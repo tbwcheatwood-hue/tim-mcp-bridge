@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Tim MCP Bridge">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="arch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
+  <path d="M24 84 C36 42, 92 42, 104 84" fill="none" stroke="url(#arch)" stroke-width="7" stroke-linecap="round"/>
+  <line x1="20" y1="84" x2="108" y2="84" stroke="#94a3b8" stroke-width="4" stroke-linecap="round"/>
+  <line x1="42" y1="62" x2="42" y2="84" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+  <line x1="64" y1="53" x2="64" y2="84" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+  <line x1="86" y1="62" x2="86" y2="84" stroke="#34d399" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="24" cy="84" r="6" fill="#38bdf8"/>
+  <circle cx="104" cy="84" r="6" fill="#34d399"/>
+  <path d="M64 20 L78 26 V37 C78 46 72 52 64 56 C56 52 50 46 50 37 V26 Z" fill="#0f172a" stroke="#34d399" stroke-width="3"/>
+  <path d="M58 37 L62 41 L71 32" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
