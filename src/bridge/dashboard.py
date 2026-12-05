@@ -230,13 +230,19 @@ def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
     return DashboardHandler
 
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with larger listen backlog for concurrent status polls."""
+
+    request_queue_size = 32
+
+
 def start_dashboard_server(
     config: BridgeConfig, *, host: str = "127.0.0.1", port: int = 8765
 ) -> ThreadingHTTPServer:
     """Bind the read-only dashboard strictly to a loopback host."""
     if host not in LOOPBACK_HOSTS:
         raise PolicyViolationError(f"Dashboard host must be loopback, got {host!r}")
-    return ThreadingHTTPServer((host, port), make_handler(config))
+    return LoopbackHTTPServer((host, port), make_handler(config))
 
 
 def main(argv: list[str] | None = None) -> int:

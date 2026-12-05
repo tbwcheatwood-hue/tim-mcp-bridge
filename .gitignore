@@ -4,6 +4,8 @@ __pycache__/
 *$py.class
 *.egg-info/
 .pytest_cache/
+.pytest_tmp/
+.rehearsal_tmp/
 .ruff_cache/
 dist/
 build/

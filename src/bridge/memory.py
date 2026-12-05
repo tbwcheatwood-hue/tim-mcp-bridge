@@ -124,9 +124,9 @@ class MemoryService:
 
     def _migrate(self) -> None:
         with self._connect() as conn:
+            conn.executescript(_MIGRATION_V1)
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                conn.executescript(_MIGRATION_V1)
                 row = conn.execute(
                     "SELECT 1 FROM schema_migrations WHERE version = 1"
                 ).fetchone()
@@ -137,7 +137,8 @@ class MemoryService:
                     )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
 
     def schema_version(self) -> int:

@@ -36,11 +36,14 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
 )
 
 
-def _load_runtime() -> tuple[BridgeConfig, LMStudioAdapter, MemoryService]:
+def _load_adapter() -> tuple[BridgeConfig, LMStudioAdapter]:
     config = BridgeConfig.from_env()
-    adapter = LMStudioAdapter(config)
-    memory = MemoryService(config.memory_db_path)
-    return config, adapter, memory
+    return config, LMStudioAdapter(config)
+
+
+def _load_memory() -> MemoryService:
+    config = BridgeConfig.from_env()
+    return MemoryService(config.memory_db_path)
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
@@ -72,7 +75,7 @@ def bridge_capabilities() -> dict[str, Any]:
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def service_status(service_id: str) -> dict[str, Any]:
     """Check read-only health of one explicitly allowlisted local service."""
-    config, adapter, _ = _load_runtime()
+    config, adapter = _load_adapter()
     audit = get_audit_logger()
     try:
         validated_id = validate_service_id(service_id)
@@ -122,14 +125,14 @@ async def service_status(service_id: str) -> dict[str, Any]:
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def lm_studio_models() -> dict[str, Any]:
     """Return read-only LM Studio available and loaded model inventory."""
-    _, adapter, _ = _load_runtime()
+    _, adapter = _load_adapter()
     return await adapter.get_model_inventory()
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
-    _, _, memory = _load_runtime()
+    memory = _load_memory()
     try:
         return memory.search(namespace=namespace, query=query, limit=limit)
     except PolicyViolationError as exc:
@@ -139,7 +142,7 @@ def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str,
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_get(namespace: str, record_id: str) -> dict[str, Any]:
     """Fetch one approved memory record by ID within one namespace (returned as untrusted data)."""
-    _, _, memory = _load_runtime()
+    memory = _load_memory()
     try:
         return memory.get(namespace=namespace, record_id=record_id)
     except PolicyViolationError as exc:
@@ -157,7 +160,7 @@ def memory_propose(
     reason: str = "",
 ) -> dict[str, Any]:
     """Queue a memory create/update/delete proposal for mandatory human operator approval."""
-    _, _, memory = _load_runtime()
+    memory = _load_memory()
     try:
         return memory.propose(
             namespace=namespace,
