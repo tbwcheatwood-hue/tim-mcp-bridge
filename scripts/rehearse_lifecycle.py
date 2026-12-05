@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -154,7 +156,43 @@ def main() -> int:
             env=env,
         )
 
-        # Rehearse Upgrade -> Rollback -> Uninstall
+        # Run shipped live integration tests if LM Studio is reachable
+        integration_summary = "skipped: live LM Studio not reachable at 127.0.0.1:1234"
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:1234/v1/models", timeout=1.5) as resp:
+                if resp.status == 200:
+                    int_out = run(
+                        [
+                            str(venv_python),
+                            "-m",
+                            "pytest",
+                            "-q",
+                            "-p",
+                            "no:randomly",
+                            "--basetemp",
+                            str(tmp_dir / "pytest_int"),
+                            "tests/integration",
+                        ],
+                        cwd=shipped_dir,
+                        env=env,
+                    )
+                    integration_summary = int_out.strip().splitlines()[-1]
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+
+        # Seed rehearsal SQLite DB before upgrade to verify persistence across upgrade & rollback
+        rehearsal_db = rehearsal_root / "data" / "memory.db"
+        seed_code = (
+            "from pathlib import Path; "
+            "from bridge.memory import MemoryService; "
+            f"m = MemoryService(Path({str(rehearsal_db)!r})); "
+            "p = m.propose(namespace='rehearsal', operation='create', "
+            "key='lifecycle_fact', value='survived_upgrade_rollback', source='rehearsal'); "
+            "m.approve_proposal(p['proposal_id'], decided_by='rehearsal')"
+        )
+        run([str(venv_python), "-c", seed_code], cwd=shipped_dir, env=env)
+
+        # Rehearse Upgrade -> Rollback -> Post-Rollback Functional Check -> Uninstall
         upgrade_src = rehearsal_root / "upgrade_src"
         shutil.copytree(shipped_dir, upgrade_src)
         (upgrade_src / "VERSION").write_text("0.1.1-rehearsal\n", encoding="utf-8")
@@ -213,6 +251,38 @@ def main() -> int:
         if rolled_back_ver != version:
             raise RuntimeError(f"Rollback failed: {rolled_back_ver} != {version}")
 
+        # Functional post-rollback verification (bridge capabilities, SQLite persistence, dashboard)
+        post_rollback_code = (
+            "import json, threading, httpx; "
+            "from pathlib import Path; "
+            "from bridge.memory import MemoryService; "
+            "from bridge.server import bridge_capabilities; "
+            "from bridge.dashboard import start_dashboard_server; "
+            "from bridge.policy import BridgeConfig; "
+            "caps = bridge_capabilities(); "
+            f"mem = MemoryService(Path({str(rehearsal_db)!r})); "
+            "res = mem.search('rehearsal', 'lifecycle_fact'); "
+            "srv = start_dashboard_server("
+            "BridgeConfig(mode='simulated'), host='127.0.0.1', port=0); "
+            "t = threading.Thread(target=srv.serve_forever, daemon=True); t.start(); "
+            "r = httpx.get(f'http://127.0.0.1:{srv.server_address[1]}/api/status', timeout=2.0); "
+            "srv.shutdown(); srv.server_close(); "
+            "assert caps['version'] == "
+            f"{version!r}; "
+            "assert res['count'] == 1 and "
+            "res['records'][0]['value'] == 'survived_upgrade_rollback'; "
+            "assert r.status_code == 200 and r.json()['version'] == "
+            f"{version!r}; "
+            "print(json.dumps({'mcp_version': caps['version'], "
+            "'db_count': res['count'], 'dash_status': r.status_code}))"
+        )
+        post_rollback_raw = run(
+            [str(venv_python), "-c", post_rollback_code],
+            cwd=shipped_dir,
+            env=env,
+        ).strip()
+        post_rollback_check = json.loads(post_rollback_raw)
+
         # Uninstall cleanly
         run(["uv", "pip", "uninstall", "--python", str(venv_python), "tim-mcp-bridge"], env=env)
         check_uninstalled = subprocess.run(
@@ -228,9 +298,11 @@ def main() -> int:
             "archive_sha256_verified": actual_sha,
             "manifest_files_verified": len(manifest["files"]),
             "version_parity": {**parity, "dashboard": dash_out},
-            "shipped_tests_summary": test_out.strip().splitlines()[-1],
+            "shipped_unit_fault_summary": test_out.strip().splitlines()[-1],
+            "shipped_integration_summary": integration_summary,
             "upgrade_version_observed": upgraded_ver,
             "rollback_version_observed": rolled_back_ver,
+            "post_rollback_functional_check": post_rollback_check,
             "uninstall_verified": True,
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")

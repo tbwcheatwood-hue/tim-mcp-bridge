@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS action_approvals (
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
+    approved_by TEXT,
+    approved_at TEXT,
     consumed_at TEXT
 );
 
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS action_executions (
     approval_id TEXT NOT NULL,
     action_name TEXT NOT NULL,
     actor_id TEXT NOT NULL,
+    args_hash TEXT NOT NULL DEFAULT '',
     result_json TEXT NOT NULL,
     executed_at TEXT NOT NULL
 );
@@ -112,6 +115,23 @@ class ControlledActionController:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(_ACTION_SCHEMA)
+            approval_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(action_approvals)").fetchall()
+            }
+            if "approved_by" not in approval_cols:
+                conn.execute("ALTER TABLE action_approvals ADD COLUMN approved_by TEXT")
+            if "approved_at" not in approval_cols:
+                conn.execute("ALTER TABLE action_approvals ADD COLUMN approved_at TEXT")
+
+            exec_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(action_executions)").fetchall()
+            }
+            if "args_hash" not in exec_cols:
+                conn.execute(
+                    "ALTER TABLE action_executions ADD COLUMN args_hash TEXT NOT NULL DEFAULT ''"
+                )
 
     def _sign_token(
         self,
@@ -136,10 +156,10 @@ class ControlledActionController:
         actor_id: str,
         ttl_seconds: int = 120,
     ) -> dict[str, Any]:
-        """Generate a side-effect-free preview and argument-bound approval request."""
+        """Generate a side-effect-free preview and queue a pending approval request."""
         if action_name not in self.SUPPORTED_ACTIONS:
             raise PolicyViolationError(f"Unsupported action: {action_name!r}")
-        if not actor_id or not actor_id.strip():
+        if not isinstance(actor_id, str) or not actor_id.strip():
             raise PolicyViolationError("actor_id is required")
         actor = actor_id.strip()[:64]
         validated_args = _validate_preview_args(args)
@@ -152,14 +172,6 @@ class ControlledActionController:
         expires_at = expires_dt.isoformat()
         approval_id = f"apr_{uuid.uuid4().hex[:16]}"
         nonce = secrets.token_hex(12)
-        token = self._sign_token(
-            approval_id=approval_id,
-            action_name=action_name,
-            args_hash=args_hash,
-            actor_id=actor,
-            expires_at=expires_at,
-            nonce=nonce,
-        )
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -168,8 +180,9 @@ class ControlledActionController:
                     """
                     INSERT INTO action_approvals (
                         approval_id, action_name, args_hash, canonical_args,
-                        actor_id, nonce, status, created_at, expires_at, consumed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+                        actor_id, nonce, status, created_at, expires_at,
+                        approved_by, approved_at, consumed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL)
                     """,
                     (
                         approval_id,
@@ -199,12 +212,88 @@ class ControlledActionController:
             "args": validated_args,
             "actor_id": actor,
             "expires_at": expires_at,
-            "token": token,
+            "status": "pending",
+            "requires_human_approval": True,
             "side_effects": False,
         }
 
+    def approve(self, approval_id: str, *, approved_by: str) -> dict[str, Any]:
+        """Operator-only approval minting a one-time argument-bound execution token."""
+        if not isinstance(approved_by, str) or not approved_by.strip():
+            raise PolicyViolationError("approved_by is required")
+        approver = approved_by.strip()[:64]
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM action_approvals WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if row is None:
+                    raise ActionDeniedError(f"Approval {approval_id!r} not found")
+                if row["status"] != "pending":
+                    raise ActionDeniedError(f"Approval {approval_id!r} is already {row['status']}")
+                if datetime.fromisoformat(row["expires_at"]) <= now_dt:
+                    conn.execute(
+                        "UPDATE action_approvals SET status = 'expired' WHERE approval_id = ?",
+                        (approval_id,),
+                    )
+                    conn.execute("COMMIT;")
+                    raise ActionDeniedError("Approval request has expired")
+
+                token = self._sign_token(
+                    approval_id=approval_id,
+                    action_name=row["action_name"],
+                    args_hash=row["args_hash"],
+                    actor_id=row["actor_id"],
+                    expires_at=row["expires_at"],
+                    nonce=row["nonce"],
+                )
+                conn.execute(
+                    """
+                    UPDATE action_approvals
+                    SET status = 'approved', approved_by = ?, approved_at = ?
+                    WHERE approval_id = ?
+                    """,
+                    (approver, now_iso, approval_id),
+                )
+                conn.execute("COMMIT;")
+            except ActionDeniedError:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+        self._audit.record(
+            "action.approve",
+            outcome="approved",
+            actor=approver,
+            details={
+                "approval_id": approval_id,
+                "actor_id": row["actor_id"],
+                "action_name": row["action_name"],
+            },
+        )
+        return {
+            "approval_id": approval_id,
+            "status": "approved",
+            "approved_by": approver,
+            "approved_at": now_iso,
+            "expires_at": row["expires_at"],
+            "token": token,
+        }
+
     def cancel(self, approval_id: str, *, actor_id: str) -> dict[str, Any]:
-        """Cancel a pending approval so it cannot be executed later."""
+        """Cancel a pending or approved request so it cannot be executed later."""
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise PolicyViolationError("actor_id is required")
+        actor = actor_id.strip()[:64]
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -214,9 +303,9 @@ class ControlledActionController:
                 ).fetchone()
                 if row is None:
                     raise ActionDeniedError(f"Approval {approval_id!r} not found")
-                if row["actor_id"] != actor_id:
+                if row["actor_id"] != actor:
                     raise ActionDeniedError("Actor mismatch on cancellation")
-                if row["status"] != "pending":
+                if row["status"] not in {"pending", "approved"}:
                     raise ActionDeniedError(f"Approval already {row['status']}")
                 conn.execute(
                     "UPDATE action_approvals SET status = 'cancelled' WHERE approval_id = ?",
@@ -224,18 +313,22 @@ class ControlledActionController:
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
         self._audit.record(
             "action.cancel",
             outcome="cancelled",
-            actor=actor_id,
+            actor=actor,
             details={"approval_id": approval_id},
         )
         return {"approval_id": approval_id, "status": "cancelled"}
 
     def reject(self, approval_id: str, *, actor_id: str) -> dict[str, Any]:
-        """Explicitly reject a pending approval."""
+        """Explicitly reject a pending or approved request."""
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise PolicyViolationError("actor_id is required")
+        actor = actor_id.strip()[:64]
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
@@ -245,7 +338,7 @@ class ControlledActionController:
                 ).fetchone()
                 if row is None:
                     raise ActionDeniedError(f"Approval {approval_id!r} not found")
-                if row["status"] != "pending":
+                if row["status"] not in {"pending", "approved"}:
                     raise ActionDeniedError(f"Approval already {row['status']}")
                 conn.execute(
                     "UPDATE action_approvals SET status = 'rejected' WHERE approval_id = ?",
@@ -253,12 +346,13 @@ class ControlledActionController:
                 )
                 conn.execute("COMMIT;")
             except Exception:
-                conn.execute("ROLLBACK;")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
                 raise
         self._audit.record(
             "action.reject",
             outcome="rejected",
-            actor=actor_id,
+            actor=actor,
             details={"approval_id": approval_id},
         )
         return {"approval_id": approval_id, "status": "rejected"}
@@ -274,14 +368,17 @@ class ControlledActionController:
         idempotency_key: str,
     ) -> dict[str, Any]:
         """Execute an approved action only if all server-side safety gates pass."""
-        if not IDEMPOTENCY_RE.fullmatch(idempotency_key or ""):
+        if not isinstance(idempotency_key, str) or not IDEMPOTENCY_RE.fullmatch(idempotency_key):
             raise PolicyViolationError("Invalid idempotency_key format")
+        if not isinstance(actor_id, str) or not actor_id.strip():
+            raise PolicyViolationError("actor_id is required")
+        actor = actor_id.strip()[:64]
 
         if self._config.kill_switch:
             self._audit.record(
                 "action.execute",
                 outcome="denied_kill_switch",
-                actor=actor_id,
+                actor=actor,
                 details={"approval_id": approval_id},
             )
             raise ActionDeniedError("Kill switch is active; all actions are halted")
@@ -290,7 +387,7 @@ class ControlledActionController:
             self._audit.record(
                 "action.execute",
                 outcome="denied_read_only",
-                actor=actor_id,
+                actor=actor,
                 details={"approval_id": approval_id},
             )
             raise ActionDeniedError("Bridge is in read-only mode")
@@ -299,7 +396,7 @@ class ControlledActionController:
             self._audit.record(
                 "action.execute",
                 outcome="denied_disabled",
-                actor=actor_id,
+                actor=actor,
                 details={"approval_id": approval_id},
             )
             raise ActionDeniedError("Controlled actions are disabled by default")
@@ -313,39 +410,63 @@ class ControlledActionController:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                existing_exec = conn.execute(
-                    "SELECT result_json FROM action_executions WHERE idempotency_key = ?",
-                    (idempotency_key,),
-                ).fetchone()
-                if existing_exec is not None:
-                    conn.execute("COMMIT;")
-                    cached = json.loads(existing_exec["result_json"])
-                    cached["idempotent_replay"] = True
-                    return cached
-
-                quota_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM action_executions WHERE executed_at >= ?",
-                    (one_hour_ago,),
-                ).fetchone()
-                if quota_row and int(quota_row["cnt"]) >= self._quota_per_hour:
-                    raise ActionDeniedError("Hourly action quota exceeded")
-
                 apr = conn.execute(
                     "SELECT * FROM action_approvals WHERE approval_id = ?",
                     (approval_id,),
                 ).fetchone()
                 if apr is None:
                     raise ActionDeniedError(f"Approval {approval_id!r} not found")
-                if apr["status"] != "pending":
-                    raise ActionDeniedError(
-                        f"Approval {approval_id!r} is {apr['status']} and cannot be replayed"
-                    )
-                if apr["actor_id"] != actor_id:
+                if apr["actor_id"] != actor:
                     raise ActionDeniedError("Approval actor mismatch")
                 if apr["action_name"] != action_name:
                     raise ActionDeniedError("Approval action mismatch")
                 if apr["args_hash"] != args_hash:
                     raise ActionDeniedError("Approval arguments do not match approved digest")
+
+                expected = self._sign_token(
+                    approval_id=approval_id,
+                    action_name=action_name,
+                    args_hash=args_hash,
+                    actor_id=actor,
+                    expires_at=apr["expires_at"],
+                    nonce=apr["nonce"],
+                )
+                if not hmac.compare_digest(expected, token or ""):
+                    raise ActionDeniedError("Invalid approval signature")
+
+                existing_exec = conn.execute(
+                    """
+                    SELECT approval_id, action_name, actor_id, args_hash, result_json
+                    FROM action_executions
+                    WHERE idempotency_key = ?
+                    """,
+                    (idempotency_key,),
+                ).fetchone()
+                if existing_exec is not None:
+                    if (
+                        existing_exec["approval_id"] != approval_id
+                        or existing_exec["actor_id"] != actor
+                        or existing_exec["action_name"] != action_name
+                        or (existing_exec["args_hash"] and existing_exec["args_hash"] != args_hash)
+                    ):
+                        raise ActionDeniedError("Idempotency key mismatch with original execution")
+                    conn.execute("COMMIT;")
+                    cached = json.loads(existing_exec["result_json"])
+                    cached["idempotent_replay"] = True
+                    self._audit.record(
+                        "action.execute",
+                        outcome="idempotent_replay",
+                        actor=actor,
+                        details={"approval_id": approval_id, "idempotency_key": idempotency_key},
+                    )
+                    return cached
+
+                if apr["status"] == "pending":
+                    raise ActionDeniedError("Approval has not been approved by an operator")
+                if apr["status"] != "approved":
+                    raise ActionDeniedError(
+                        f"Approval {approval_id!r} is {apr['status']} and cannot be replayed"
+                    )
                 if datetime.fromisoformat(apr["expires_at"]) <= now_dt:
                     conn.execute(
                         "UPDATE action_approvals SET status = 'expired' WHERE approval_id = ?",
@@ -354,16 +475,12 @@ class ControlledActionController:
                     conn.execute("COMMIT;")
                     raise ActionDeniedError("Approval token has expired")
 
-                expected = self._sign_token(
-                    approval_id=approval_id,
-                    action_name=action_name,
-                    args_hash=args_hash,
-                    actor_id=actor_id,
-                    expires_at=apr["expires_at"],
-                    nonce=apr["nonce"],
-                )
-                if not hmac.compare_digest(expected, token or ""):
-                    raise ActionDeniedError("Invalid approval signature")
+                quota_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM action_executions WHERE executed_at >= ?",
+                    (one_hour_ago,),
+                ).fetchone()
+                if quota_row and int(quota_row["cnt"]) >= self._quota_per_hour:
+                    raise ActionDeniedError("Hourly action quota exceeded")
 
                 result = {
                     "executed": True,
@@ -387,14 +504,15 @@ class ControlledActionController:
                     """
                     INSERT INTO action_executions (
                         idempotency_key, approval_id, action_name,
-                        actor_id, result_json, executed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        actor_id, args_hash, result_json, executed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         idempotency_key,
                         approval_id,
                         action_name,
-                        actor_id,
+                        actor,
+                        args_hash,
                         _canonical_json(result),
                         now_iso,
                     ),
@@ -406,7 +524,7 @@ class ControlledActionController:
                 self._audit.record(
                     "action.execute",
                     outcome="denied",
-                    actor=actor_id,
+                    actor=actor,
                     details={"approval_id": approval_id, "reason": str(exc)},
                 )
                 raise
@@ -418,7 +536,7 @@ class ControlledActionController:
         self._audit.record(
             "action.execute",
             outcome="executed",
-            actor=actor_id,
+            actor=actor,
             details={"approval_id": approval_id, "action_name": action_name},
         )
         return result

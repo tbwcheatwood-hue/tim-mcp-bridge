@@ -12,12 +12,21 @@ from bridge.policy import (
     utc_now_iso,
 )
 
+MAX_INVENTORY_MODELS = 100
+
 ADAPTER_METADATA = {
     "service_id": "lm-studio",
     "owner": ALLOWLISTED_SERVICES["lm-studio"].owner,
     "permission_scope": ALLOWLISTED_SERVICES["lm-studio"].permission_scope,
     "read_only": True,
 }
+
+
+def _optional_int(value: Any) -> int | None:
+    """Return value if it is an int (excluding bool), else None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
 
 _SIMULATED_HEALTH_MODELS = [
     {"id": "simulated-qwen-local", "object": "model", "owned_by": "simulated"}
@@ -142,6 +151,15 @@ class LMStudioAdapter:
         observed_at = utc_now_iso()
         if self._config.mode == "simulated":
             loaded = [m for m in _SIMULATED_INVENTORY_MODELS if m.get("state") == "loaded"]
+            self._audit.record(
+                "adapter.lm_studio.models",
+                outcome="simulated",
+                details={
+                    "service_id": self.service_id,
+                    "total_count": len(_SIMULATED_INVENTORY_MODELS),
+                    "loaded_count": len(loaded),
+                },
+            )
             return {
                 "service_id": self.service_id,
                 "status": "healthy",
@@ -154,6 +172,8 @@ class LMStudioAdapter:
                 "available_models": _SIMULATED_INVENTORY_MODELS,
                 "loaded_count": len(loaded),
                 "total_count": len(_SIMULATED_INVENTORY_MODELS),
+                "raw_total_count": len(_SIMULATED_INVENTORY_MODELS),
+                "truncated": False,
                 "error": None,
             }
 
@@ -183,6 +203,8 @@ class LMStudioAdapter:
                 "available_models": [],
                 "loaded_count": 0,
                 "total_count": 0,
+                "raw_total_count": 0,
+                "truncated": False,
                 "error": error_msg,
             }
 
@@ -206,31 +228,37 @@ class LMStudioAdapter:
                 "available_models": [],
                 "loaded_count": 0,
                 "total_count": 0,
+                "raw_total_count": 0,
+                "truncated": False,
                 "error": error_msg,
             }
 
         sanitized: list[dict[str, Any]] = []
-        for item in raw_models[:100]:
+        for item in raw_models[:MAX_INVENTORY_MODELS]:
             if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                 continue
+            caps_raw = item.get("capabilities")
+            caps = [
+                redact_text(str(c)[:32])
+                for c in (caps_raw if isinstance(caps_raw, list) else [])
+                if isinstance(c, str)
+            ][:16]
             sanitized.append(
                 {
                     "id": redact_text(item["id"][:200]),
-                    "type": str(item.get("type", "unknown"))[:32],
+                    "type": redact_text(str(item.get("type", "unknown"))[:32]),
                     "publisher": redact_text(str(item.get("publisher", ""))[:100]),
-                    "arch": str(item.get("arch", ""))[:64],
-                    "quantization": str(item.get("quantization", ""))[:32],
-                    "state": str(item.get("state", "unknown"))[:32],
-                    "max_context_length": item.get("max_context_length"),
-                    "loaded_context_length": item.get("loaded_context_length"),
-                    "capabilities": [
-                        str(c)[:32]
-                        for c in (item.get("capabilities") or [])
-                        if isinstance(c, str)
-                    ][:16],
+                    "arch": redact_text(str(item.get("arch", ""))[:64]),
+                    "quantization": redact_text(str(item.get("quantization", ""))[:32]),
+                    "state": redact_text(str(item.get("state", "unknown"))[:32]),
+                    "max_context_length": _optional_int(item.get("max_context_length")),
+                    "loaded_context_length": _optional_int(item.get("loaded_context_length")),
+                    "capabilities": caps,
                 }
             )
 
+        raw_total = len(raw_models)
+        truncated = raw_total > MAX_INVENTORY_MODELS
         loaded = [m for m in sanitized if m["state"] == "loaded"]
         self._audit.record(
             "adapter.lm_studio.models",
@@ -238,6 +266,8 @@ class LMStudioAdapter:
             details={
                 "service_id": self.service_id,
                 "total_count": len(sanitized),
+                "raw_total_count": raw_total,
+                "truncated": truncated,
                 "loaded_count": len(loaded),
             },
         )
@@ -253,5 +283,7 @@ class LMStudioAdapter:
             "available_models": sanitized,
             "loaded_count": len(loaded),
             "total_count": len(sanitized),
+            "raw_total_count": raw_total,
+            "truncated": truncated,
             "error": None,
         }

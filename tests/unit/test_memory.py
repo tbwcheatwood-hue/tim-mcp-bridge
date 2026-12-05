@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -136,3 +137,74 @@ def test_search_escapes_like_wildcards(tmp_path: Path) -> None:
     assert mem.search("ns", "%")["count"] == 1
     assert mem.search("ns", "%")["records"][0]["key"] == "pct"
     assert mem.search("ns", "_")["count"] == 0
+
+
+def test_update_and_delete_reject_mismatched_key_for_record_id(tmp_path: Path) -> None:
+    """Regression test for AUD-F04: update/delete proposals cannot spoof record key."""
+    mem = MemoryService(tmp_path / "spoof.db")
+    p = mem.propose(namespace="lab", operation="create", key="critical_policy", value="keep")
+    rid = mem.approve_proposal(p["proposal_id"], decided_by="tim")["record_id"]
+
+    with pytest.raises(PolicyViolationError, match="does not match target record key"):
+        mem.propose(
+            namespace="lab",
+            operation="delete",
+            key="harmless_temp",
+            record_id=rid,
+        )
+    with pytest.raises(PolicyViolationError, match="does not match target record key"):
+        mem.propose(
+            namespace="lab",
+            operation="update",
+            key="harmless_temp",
+            value="mutated",
+            record_id=rid,
+        )
+    assert mem.get("lab", rid)["found"] is True
+
+
+def test_source_rejects_secrets_restore_validates_schema_and_special_char_paths(
+    tmp_path: Path,
+) -> None:
+    """Regression test for AUD-F07: secret source rejection, schema-checked restore, # URI."""
+    special_dir = tmp_path / "dir#with?percent%1"
+    special_dir.mkdir()
+    db = special_dir / "mem#1.db"
+    mem = MemoryService(db)
+
+    with pytest.raises(PolicyViolationError, match="source"):
+        mem.propose(
+            namespace="lab",
+            operation="create",
+            key="k1",
+            value="harmless",
+            source="sk-AbCdEfGhIjKlMnOpQrStUv",
+        )
+
+    p = mem.propose(namespace="lab", operation="create", key="k1", value="ok", source="tim")
+    mem.approve_proposal(p["proposal_id"], decided_by="tim")
+    assert mem.search("lab", "k1")["count"] == 1
+
+    empty_db = tmp_path / "empty.db"
+    sqlite3.connect(str(empty_db)).close()
+    with pytest.raises(PolicyViolationError, match="missing required memory schema"):
+        mem.restore_database(empty_db)
+    assert mem.search("lab", "k1")["count"] == 1
+
+
+def test_readonly_queries_avoid_repeated_migrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for AUD-F14: already-migrated MemoryService skips _migrate()."""
+    db = tmp_path / "ro_dir" / "memory.db"
+    mem = MemoryService(db)
+    p = mem.propose(namespace="lab", operation="create", key="k1", value="v1")
+    rid = mem.approve_proposal(p["proposal_id"], decided_by="tim")["record_id"]
+
+    def _fail_migrate(self: MemoryService) -> None:
+        raise AssertionError("_migrate() should not run on an already-migrated DB")
+
+    monkeypatch.setattr(MemoryService, "_migrate", _fail_migrate)
+    ro_mem = MemoryService(db)
+    assert ro_mem.search("lab", "k1")["count"] == 1
+    assert ro_mem.get("lab", rid)["found"] is True

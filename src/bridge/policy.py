@@ -51,7 +51,7 @@ def validate_service_id(service_id: Any) -> str:
     return candidate
 
 
-def validate_loopback_url(url: str) -> str:
+def validate_loopback_url(url: str, *, allow_path: bool = False) -> str:
     """Ensure endpoint URL uses http(s) and points strictly to loopback."""
     if not isinstance(url, str) or not url.strip():
         raise PolicyViolationError("Endpoint URL must be a non-empty string")
@@ -65,6 +65,10 @@ def validate_loopback_url(url: str) -> str:
         raise PolicyViolationError(
             f"Non-loopback host {host!r} is prohibited by server policy"
         )
+    if ".." in parsed.path.split("/"):
+        raise PolicyViolationError("Endpoint URL path must not contain '..' segments")
+    if not allow_path and parsed.path not in {"", "/"}:
+        raise PolicyViolationError("Base endpoint URL must not include a path prefix")
     if parsed.query or parsed.fragment:
         raise PolicyViolationError("Base endpoint URL must not include query or fragment")
     return url.strip().rstrip("/")
@@ -116,12 +120,15 @@ class BridgeConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_bytes: int = DEFAULT_MAX_BYTES
     memory_db_path: Path = Path("data/memory.db")
+    audit_log_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
             raise PolicyViolationError(f"Invalid bridge mode: {self.mode!r}")
         object.__setattr__(
-            self, "lm_studio_base_url", validate_loopback_url(self.lm_studio_base_url)
+            self,
+            "lm_studio_base_url",
+            validate_loopback_url(self.lm_studio_base_url, allow_path=False),
         )
         if not (0.1 <= self.timeout_seconds <= 30.0):
             raise PolicyViolationError("timeout_seconds must be between 0.1 and 30.0")
@@ -133,7 +140,21 @@ class BridgeConfig:
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> BridgeConfig:
         """Build a validated BridgeConfig from environment variables."""
-        root = repo_root or Path(__file__).resolve().parents[2]
+        if repo_root is not None:
+            data_root = repo_root / "data"
+        else:
+            candidate_root = Path(__file__).resolve().parents[2]
+            if (candidate_root / "pyproject.toml").is_file():
+                data_root = candidate_root / "data"
+            else:
+                xdg_data = os.environ.get("XDG_DATA_HOME")
+                base_data = (
+                    Path(xdg_data).expanduser()
+                    if xdg_data
+                    else (Path.home() / ".local" / "share")
+                )
+                data_root = base_data / "tim-mcp-bridge"
+
         mode = os.environ.get("BRIDGE_MODE", "live").strip().lower()
         read_only_mode = _parse_bool_env("BRIDGE_READ_ONLY", True)
         actions_enabled = _parse_bool_env("BRIDGE_ACTIONS_ENABLED", False)
@@ -142,7 +163,11 @@ class BridgeConfig:
         timeout = float(os.environ.get("BRIDGE_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS))
         max_bytes = int(os.environ.get("BRIDGE_MAX_BYTES", DEFAULT_MAX_BYTES))
         db_raw = os.environ.get("BRIDGE_MEMORY_DB")
-        db_path = Path(db_raw).expanduser() if db_raw else (root / "data" / "memory.db")
+        db_path = Path(db_raw).expanduser() if db_raw else (data_root / "memory.db")
+        audit_raw = os.environ.get("BRIDGE_AUDIT_LOG")
+        audit_log_path = (
+            Path(audit_raw).expanduser() if audit_raw else (db_path.parent / "audit.jsonl")
+        )
         return cls(
             mode=mode,
             read_only_mode=read_only_mode,
@@ -152,6 +177,7 @@ class BridgeConfig:
             timeout_seconds=timeout,
             max_bytes=max_bytes,
             memory_db_path=db_path,
+            audit_log_path=audit_log_path,
         )
 
 
@@ -173,13 +199,14 @@ async def bounded_http_get_json(
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> BoundedHttpResult:
     """Perform a loopback-only HTTP GET expecting a bounded JSON object."""
-    validate_loopback_url(url)
+    validate_loopback_url(url, allow_path=True)
 
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
             follow_redirects=False,
+            trust_env=False,
         ) as client:
             async with client.stream("GET", url) as resp:
                 latency_ms = round((time.monotonic() - started) * 1000.0, 2)

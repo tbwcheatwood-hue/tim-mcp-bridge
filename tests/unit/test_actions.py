@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from bridge.actions import ActionDeniedError, ControlledActionController
-from bridge.policy import BridgeConfig
+from bridge.policy import BridgeConfig, PolicyViolationError
 
 
 def test_actions_disabled_by_default_and_kill_switch(tmp_path: Path) -> None:
@@ -21,11 +21,14 @@ def test_actions_disabled_by_default_and_kill_switch(tmp_path: Path) -> None:
         actor_id="tim",
     )
     assert prev["side_effects"] is False
+    assert prev["status"] == "pending"
+    assert "token" not in prev
+    approved = default_ctrl.approve(prev["approval_id"], approved_by="operator-tim")
 
     with pytest.raises(ActionDeniedError, match="read-only mode"):
         default_ctrl.execute(
             approval_id=prev["approval_id"],
-            token=prev["token"],
+            token=approved["token"],
             action_name="bounded_text_preview",
             args={"text": "hello world", "label": "smoke"},
             actor_id="tim",
@@ -40,7 +43,7 @@ def test_actions_disabled_by_default_and_kill_switch(tmp_path: Path) -> None:
     with pytest.raises(ActionDeniedError, match="Kill switch"):
         kill_ctrl.execute(
             approval_id=prev["approval_id"],
-            token=prev["token"],
+            token=approved["token"],
             action_name="bounded_text_preview",
             args={"text": "hello world", "label": "smoke"},
             actor_id="tim",
@@ -62,12 +65,13 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
         args={"text": "approved text", "label": "one"},
         actor_id="tim",
     )
+    a1 = ctrl.approve(p1["approval_id"], approved_by="operator-tim")
 
     # Altered arguments must fail with zero side effects
     with pytest.raises(ActionDeniedError, match="arguments do not match"):
         ctrl.execute(
             approval_id=p1["approval_id"],
-            token=p1["token"],
+            token=a1["token"],
             action_name="bounded_text_preview",
             args={"text": "tampered text", "label": "one"},
             actor_id="tim",
@@ -79,7 +83,7 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
     with pytest.raises(ActionDeniedError, match="actor mismatch"):
         ctrl.execute(
             approval_id=p1["approval_id"],
-            token=p1["token"],
+            token=a1["token"],
             action_name="bounded_text_preview",
             args={"text": "approved text", "label": "one"},
             actor_id="mallory",
@@ -90,7 +94,7 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
     # Valid execution succeeds
     res = ctrl.execute(
         approval_id=p1["approval_id"],
-        token=p1["token"],
+        token=a1["token"],
         action_name="bounded_text_preview",
         args={"text": "approved text", "label": "one"},
         actor_id="tim",
@@ -104,7 +108,7 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
     with pytest.raises(ActionDeniedError, match="consumed"):
         ctrl.execute(
             approval_id=p1["approval_id"],
-            token=p1["token"],
+            token=a1["token"],
             action_name="bounded_text_preview",
             args={"text": "approved text", "label": "one"},
             actor_id="tim",
@@ -112,11 +116,11 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
         )
     assert ctrl.execution_count() == 1
 
-    # Restart + same idempotency_key returns cached result without duplicate side effect
+    # Restart + same idempotency_key + valid matching auth returns cached result
     restarted = ControlledActionController(db, config=cfg, hmac_secret=secret, quota_per_hour=2)
     idem_res = restarted.execute(
         approval_id=p1["approval_id"],
-        token=p1["token"],
+        token=a1["token"],
         action_name="bounded_text_preview",
         args={"text": "approved text", "label": "one"},
         actor_id="tim",
@@ -131,11 +135,12 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
         args={"text": "cancel me", "label": "two"},
         actor_id="tim",
     )
+    a_cancel = restarted.approve(p_cancel["approval_id"], approved_by="operator-tim")
     restarted.cancel(p_cancel["approval_id"], actor_id="tim")
     with pytest.raises(ActionDeniedError, match="cancelled"):
         restarted.execute(
             approval_id=p_cancel["approval_id"],
-            token=p_cancel["token"],
+            token=a_cancel["token"],
             action_name="bounded_text_preview",
             args={"text": "cancel me", "label": "two"},
             actor_id="tim",
@@ -148,37 +153,135 @@ def test_approval_denies_altered_replayed_expired_cancelled_and_rejected(
         args={"text": "reject me", "label": "three"},
         actor_id="tim",
     )
-    restarted.reject(p_rej["approval_id"], actor_id="tim")
+    a_rej = restarted.approve(p_rej["approval_id"], approved_by="operator-tim")
+    restarted.reject(p_rej["approval_id"], actor_id="operator-tim")
     with pytest.raises(ActionDeniedError, match="rejected"):
         restarted.execute(
             approval_id=p_rej["approval_id"],
-            token=p_rej["token"],
+            token=a_rej["token"],
             action_name="bounded_text_preview",
             args={"text": "reject me", "label": "three"},
             actor_id="tim",
             idempotency_key="idem-reject-1",
         )
 
-    # Expired approval denied
+    # Expired approval denied (advance clock past ttl_seconds without corrupting signature)
     p_exp = restarted.preview(
         action_name="bounded_text_preview",
         args={"text": "expire me", "label": "four"},
         actor_id="tim",
+        ttl_seconds=5,
     )
-    past = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
-    with sqlite3.connect(str(db)) as conn:
-        conn.execute(
-            "UPDATE action_approvals SET expires_at = ? WHERE approval_id = ?",
-            (past, p_exp["approval_id"]),
-        )
-        conn.commit()
-    with pytest.raises(ActionDeniedError, match="expired"):
-        restarted.execute(
-            approval_id=p_exp["approval_id"],
-            token=p_exp["token"],
-            action_name="bounded_text_preview",
-            args={"text": "expire me", "label": "four"},
-            actor_id="tim",
-            idempotency_key="idem-exp-1",
-        )
+    a_exp = restarted.approve(p_exp["approval_id"], approved_by="operator-tim")
+    future_dt = datetime.now(UTC) + timedelta(seconds=30)
+    with patch("bridge.actions.datetime") as mock_dt:
+        mock_dt.now.return_value = future_dt
+        mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+        with pytest.raises(ActionDeniedError, match="expired"):
+            restarted.execute(
+                approval_id=p_exp["approval_id"],
+                token=a_exp["token"],
+                action_name="bounded_text_preview",
+                args={"text": "expire me", "label": "four"},
+                actor_id="tim",
+                idempotency_key="idem-exp-1",
+            )
     assert restarted.execution_count() == 1
+
+
+def test_idempotent_replay_rejects_mismatched_actor_token_or_args(tmp_path: Path) -> None:
+    """Regression test for AUD-F01: idempotency key never bypasses auth or arg binding."""
+    db = tmp_path / "actions.db"
+    cfg = BridgeConfig(read_only_mode=False, actions_enabled=True, kill_switch=False)
+    ctrl = ControlledActionController(db, config=cfg, hmac_secret=b"s" * 32)
+    p1 = ctrl.preview(
+        action_name="bounded_text_preview",
+        args={"text": "legit", "label": "ok"},
+        actor_id="tim",
+    )
+    a1 = ctrl.approve(p1["approval_id"], approved_by="operator-tim")
+    ctrl.execute(
+        approval_id=p1["approval_id"],
+        token=a1["token"],
+        action_name="bounded_text_preview",
+        args={"text": "legit", "label": "ok"},
+        actor_id="tim",
+        idempotency_key="shared-idem-1",
+    )
+
+    with pytest.raises(ActionDeniedError):
+        ctrl.execute(
+            approval_id="apr_bogus",
+            token="forged",  # noqa: S106
+            action_name="bounded_text_preview",
+            args={"text": "legit", "label": "ok"},
+            actor_id="mallory",
+            idempotency_key="shared-idem-1",
+        )
+
+    with pytest.raises(ActionDeniedError, match="Invalid approval signature"):
+        ctrl.execute(
+            approval_id=p1["approval_id"],
+            token="forged",  # noqa: S106
+            action_name="bounded_text_preview",
+            args={"text": "legit", "label": "ok"},
+            actor_id="tim",
+            idempotency_key="shared-idem-1",
+        )
+
+    with pytest.raises(ActionDeniedError, match="arguments do not match"):
+        ctrl.execute(
+            approval_id=p1["approval_id"],
+            token=a1["token"],
+            action_name="bounded_text_preview",
+            args={"text": "tampered", "label": "ok"},
+            actor_id="tim",
+            idempotency_key="shared-idem-1",
+        )
+
+    p2 = ctrl.preview(
+        action_name="bounded_text_preview",
+        args={"text": "legit", "label": "ok"},
+        actor_id="tim",
+    )
+    a2 = ctrl.approve(p2["approval_id"], approved_by="operator-tim")
+    with pytest.raises(ActionDeniedError, match="Idempotency key mismatch"):
+        ctrl.execute(
+            approval_id=p2["approval_id"],
+            token=a2["token"],
+            action_name="bounded_text_preview",
+            args={"text": "legit", "label": "ok"},
+            actor_id="tim",
+            idempotency_key="shared-idem-1",
+        )
+
+
+def test_preview_cannot_execute_without_separate_approval_and_reject_requires_actor(
+    tmp_path: Path,
+) -> None:
+    """Regression test for AUD-F02: preview returns no token and reject requires actor_id."""
+    db = tmp_path / "actions.db"
+    cfg = BridgeConfig(read_only_mode=False, actions_enabled=True, kill_switch=False)
+    ctrl = ControlledActionController(db, config=cfg, hmac_secret=b"k" * 32)
+    prev = ctrl.preview(
+        action_name="bounded_text_preview",
+        args={"text": "pending check", "label": "wait"},
+        actor_id="agent",
+    )
+    assert "token" not in prev
+    assert prev["requires_human_approval"] is True
+
+    with pytest.raises(ActionDeniedError, match="Invalid approval signature"):
+        ctrl.execute(
+            approval_id=prev["approval_id"],
+            token="",
+            action_name="bounded_text_preview",
+            args={"text": "pending check", "label": "wait"},
+            actor_id="agent",
+            idempotency_key="idem-unapproved-1",
+        )
+
+    with pytest.raises(PolicyViolationError, match="actor_id is required"):
+        ctrl.reject(prev["approval_id"], actor_id="   ")
+    with pytest.raises(PolicyViolationError, match="actor_id is required"):
+        ctrl.cancel(prev["approval_id"], actor_id="")

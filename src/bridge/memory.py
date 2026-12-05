@@ -95,19 +95,36 @@ def validate_memory_value(value: str) -> str:
     return value
 
 
+def _sqlite_readonly_uri(path: Path) -> str:
+    """Build a percent-encoded SQLite read-only file URI safe for '#', '?', and '%'."""
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
 class MemoryService:
     """SQLite-backed memory store enforcing human approval for all mutations."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit = get_audit_logger()
-        self._migrate()
+        if not self._is_migrated():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._migrate()
+
+    def _is_migrated(self) -> bool:
+        """Return True when db_path already exists and has schema migration v1+."""
+        if not self.db_path.is_file():
+            return False
+        try:
+            with self._connect(readonly=True) as conn:
+                row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+                return bool(row and (row["v"] or 0) >= 1)
+        except sqlite3.Error:
+            return False
 
     @contextmanager
     def _connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
         if readonly:
-            uri = f"file:{self.db_path}?mode=ro"
+            uri = _sqlite_readonly_uri(self.db_path)
             conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
         else:
             conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
@@ -212,7 +229,17 @@ class MemoryService:
                 (ns, rid),
             ).fetchone()
         if row is None:
+            self._audit.record(
+                "memory.get",
+                outcome="not_found",
+                details={"namespace": ns, "record_id": rid},
+            )
             return {"found": False, "namespace": ns, "record": None}
+        self._audit.record(
+            "memory.get",
+            outcome="found",
+            details={"namespace": ns, "record_id": rid},
+        )
         return {
             "found": True,
             "namespace": ns,
@@ -247,7 +274,13 @@ class MemoryService:
                 f"operation must be one of {sorted(VALID_OPERATIONS)}"
             )
         cleaned_key = validate_memory_key(key)
+        if source is not None and not isinstance(source, str):
+            raise PolicyViolationError("source must be a string")
         cleaned_source = (source or "agent").strip()[:64] or "agent"
+        if contains_secret_like_material(cleaned_source):
+            raise PolicyViolationError("Secret-like material prohibited in source")
+        if reason is not None and not isinstance(reason, str):
+            raise PolicyViolationError("reason must be a string")
         cleaned_reason = (reason or "").strip()[:MAX_REASON_CHARS]
         if contains_secret_like_material(cleaned_reason):
             raise PolicyViolationError("Secret-like material prohibited in reason")
@@ -301,6 +334,11 @@ class MemoryService:
                     if target is None:
                         raise PolicyViolationError(
                             f"Target record {record_id!r} not found in namespace {ns!r}"
+                        )
+                    if target["key"] != cleaned_key:
+                        raise PolicyViolationError(
+                            f"Proposed key {cleaned_key!r} does not match "
+                            f"target record key {target['key']!r}"
                         )
 
                 proposal_id = f"prop_{uuid.uuid4().hex[:16]}"
@@ -423,13 +461,15 @@ class MemoryService:
                 elif op == "update":
                     cur = conn.execute(
                         """
-                        SELECT version FROM memory_records
+                        SELECT key, version FROM memory_records
                         WHERE namespace = ? AND id = ? AND deleted_at IS NULL
                         """,
                         (ns, applied_record_id),
                     ).fetchone()
                     if cur is None:
                         raise PolicyViolationError("Target record no longer active")
+                    if cur["key"] != prop["key"]:
+                        raise PolicyViolationError("Target record key mismatch")
                     conn.execute(
                         """
                         UPDATE memory_records
@@ -448,13 +488,15 @@ class MemoryService:
                 elif op == "delete":
                     cur = conn.execute(
                         """
-                        SELECT version FROM memory_records
+                        SELECT key, version FROM memory_records
                         WHERE namespace = ? AND id = ? AND deleted_at IS NULL
                         """,
                         (ns, applied_record_id),
                     ).fetchone()
                     if cur is None:
                         raise PolicyViolationError("Target record already deleted or missing")
+                    if cur["key"] != prop["key"]:
+                        raise PolicyViolationError("Target record key mismatch")
                     conn.execute(
                         """
                         UPDATE memory_records
@@ -556,15 +598,27 @@ class MemoryService:
         return dest
 
     def restore_database(self, src_path: Path) -> None:
-        """Verify backup integrity and restore into the active SQLite database."""
+        """Verify backup integrity and required schema, then restore into active SQLite DB."""
         src = Path(src_path)
         if not src.is_file():
             raise FileNotFoundError(f"Backup file not found: {src}")
-        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        src_conn = sqlite3.connect(_sqlite_readonly_uri(src), uri=True)
         try:
             check = src_conn.execute("PRAGMA integrity_check;").fetchone()
             if not check or check[0] != "ok":
                 raise RuntimeError(f"Backup source failed integrity check: {check}")
+            tables = {
+                row[0]
+                for row in src_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            required_tables = {"schema_migrations", "memory_records", "memory_proposals"}
+            if not required_tables.issubset(tables):
+                raise PolicyViolationError(
+                    "Backup source is missing required memory schema tables"
+                )
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as dst_conn:
                 src_conn.backup(dst_conn)
         finally:

@@ -5,27 +5,75 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import socket
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
-from bridge.adapters.lm_studio import ADAPTER_METADATA, LMStudioAdapter
+from bridge.adapters.registry import AdapterRegistry, create_default_registry
 from bridge.audit import get_audit_logger
 from bridge.policy import LOOPBACK_HOSTS, BridgeConfig, PolicyViolationError, utc_now_iso
 from bridge.version import get_version
 
 STALE_AFTER_SECONDS = 30.0
+_CSP_HEADER = (
+    "default-src 'none'; script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; connect-src 'self'"
+)
 
-TOOL_PERMISSIONS: list[dict[str, Any]] = [
-    {"tool": "bridge_capabilities", "scope": "read-only", "enabled": True},
-    {"tool": "service_status", "scope": "read-only:allowlist", "enabled": True},
-    {"tool": "lm_studio_models", "scope": "read-only:lm-studio", "enabled": True},
-    {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},
-    {"tool": "memory_get", "scope": "read-only:namespace", "enabled": True},
-    {"tool": "memory_propose", "scope": "queue-only:approval-required", "enabled": True},
-    {"tool": "controlled_actions", "scope": "disabled-by-default", "enabled": False},
-]
+
+def build_tool_permissions(
+    config: BridgeConfig, registry: AdapterRegistry
+) -> list[dict[str, Any]]:
+    """Compute effective server-side tool permission entries from config & registry."""
+    perms: list[dict[str, Any]] = [
+        {"tool": "bridge_capabilities", "scope": "read-only", "enabled": True},
+        {"tool": "service_status", "scope": "read-only:allowlist", "enabled": True},
+    ]
+    if registry.has("lm-studio"):
+        perms.append({"tool": "lm_studio_models", "scope": "read-only:lm-studio", "enabled": True})
+    perms.extend(
+        [
+            {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},
+            {"tool": "memory_get", "scope": "read-only:namespace", "enabled": True},
+            {
+                "tool": "memory_propose",
+                "scope": "queue-only:approval-required",
+                "enabled": True,
+            },
+            {
+                "tool": "controlled_actions",
+                "scope": "disabled-by-default"
+                if not config.actions_enabled
+                else ("halted-kill-switch" if config.kill_switch else "preview-and-approval"),
+                "enabled": bool(
+                    config.actions_enabled
+                    and not config.read_only_mode
+                    and not config.kill_switch
+                ),
+            },
+        ]
+    )
+    return perms
+
+
+def is_valid_loopback_host_header(host_header: str | None) -> bool:
+    """Validate HTTP Host header against loopback hosts to mitigate DNS rebinding."""
+    if host_header is None:
+        return True
+    candidate = host_header.strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return False
+    try:
+        parsed = urlsplit(f"http://{candidate}")
+    except ValueError:
+        return False
+    if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in LOOPBACK_HOSTS
 
 
 def classify_indicator(
@@ -49,18 +97,54 @@ def classify_indicator(
     return "live"
 
 
-async def collect_dashboard_status(config: BridgeConfig) -> dict[str, Any]:
-    """Gather read-only status across bridge, LM Studio adapter, permissions, and audit log."""
-    adapter = LMStudioAdapter(config)
-    health = await adapter.check_health()
-    inventory = await adapter.get_model_inventory()
+async def _collect_adapter_status(
+    service_id: str, config: BridgeConfig, registry: AdapterRegistry
+) -> dict[str, Any]:
+    entry = registry.get(service_id)
+    assert entry is not None
+    adapter = entry.factory(config)
+    if hasattr(adapter, "get_model_inventory"):
+        health, inventory = await asyncio.gather(
+            adapter.check_health(),
+            adapter.get_model_inventory(),
+        )
+    else:
+        health = await adapter.check_health()
+        inventory = {}
+
     indicator = classify_indicator(
         status=health["status"],
         simulated=bool(health["simulated"]),
         observed_at=health["observed_at"],
     )
-
     loaded_names = [m["id"] for m in inventory.get("loaded_models", [])]
+    return {
+        "service_id": service_id,
+        "owner": entry.metadata.get("owner", "unknown"),
+        "permission_scope": entry.metadata.get("permission_scope", "read-only"),
+        "indicator": indicator,
+        "status": health["status"],
+        "source": health["source"],
+        "observed_at": health["observed_at"],
+        "latency_ms": health["latency_ms"],
+        "last_error": health["error"] or inventory.get("error"),
+        "loaded_models": loaded_names,
+        "loaded_count": inventory.get("loaded_count", 0),
+        "total_models": inventory.get("total_count", 0),
+    }
+
+
+async def collect_dashboard_status(
+    config: BridgeConfig, *, registry: AdapterRegistry | None = None
+) -> dict[str, Any]:
+    """Gather read-only status across bridge, adapters, permissions, and shared audit log."""
+    active_registry = registry if registry is not None else create_default_registry()
+    adapters = await asyncio.gather(
+        *[
+            _collect_adapter_status(sid, config, active_registry)
+            for sid in active_registry.service_ids()
+        ]
+    )
     return {
         "version": get_version(),
         "mode": config.mode,
@@ -68,24 +152,11 @@ async def collect_dashboard_status(config: BridgeConfig) -> dict[str, Any]:
         "actions_enabled": config.actions_enabled,
         "kill_switch_active": config.kill_switch,
         "observed_at": utc_now_iso(),
-        "adapters": [
-            {
-                "service_id": adapter.service_id,
-                "owner": ADAPTER_METADATA["owner"],
-                "permission_scope": ADAPTER_METADATA["permission_scope"],
-                "indicator": indicator,
-                "status": health["status"],
-                "source": health["source"],
-                "observed_at": health["observed_at"],
-                "latency_ms": health["latency_ms"],
-                "last_error": health["error"] or inventory.get("error"),
-                "loaded_models": loaded_names,
-                "loaded_count": inventory.get("loaded_count", 0),
-                "total_models": inventory.get("total_count", 0),
-            }
-        ],
-        "tool_permissions": TOOL_PERMISSIONS,
-        "audit_events": get_audit_logger().recent_events(limit=30),
+        "adapters": list(adapters),
+        "tool_permissions": build_tool_permissions(config, active_registry),
+        "audit_events": get_audit_logger().recent_events(
+            limit=30, log_path=config.audit_log_path
+        ),
     }
 
 
@@ -125,11 +196,14 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 <script>
 let lastObservedMs = 0;
+let inFlight = false;
 const ESC_MAP = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ESC_MAP[c]);
 }
 async function refresh() {
+  if (inFlight) return;
+  inFlight = true;
   const banner = document.getElementById('banner');
   try {
     const res = await fetch('/api/status', { cache: 'no-store' });
@@ -148,6 +222,7 @@ async function refresh() {
         <td><code>${esc(a.service_id)}</code></td>
         <td><span class="badge ${esc(a.indicator)}">${esc(a.indicator)}</span></td>
         <td>${esc(a.status)}</td>
+        <td><code>${esc(a.observed_at || 'n/a')}</code></td>
         <td>${esc(a.latency_ms)} ms</td>
         <td>${esc(a.loaded_count)} / ${esc(a.total_models)} (${esc(models)})</td>
         <td>${esc(a.last_error || 'none')}</td>
@@ -155,7 +230,7 @@ async function refresh() {
     }).join('');
     document.getElementById('adapter-body').innerHTML =
       '<table><thead><tr><th>Service</th><th>Indicator</th><th>Status</th>' +
-      '<th>Latency</th><th>Loaded Models</th><th>Last Error</th></tr></thead>' +
+      '<th>Observed At</th><th>Latency</th><th>Loaded Models</th><th>Last Error</th></tr></thead>' +
       `<tbody>${rows}</tbody></table>`;
     const perms = data.tool_permissions.map(
       p => `<tr><td><code>${esc(p.tool)}</code></td>` +
@@ -176,6 +251,8 @@ async function refresh() {
     banner.innerHTML =
       '<span class="badge unavailable">disconnected</span> ' +
       `Reconnecting... (${esc(err.message)})`;
+  } finally {
+    inFlight = false;
   }
 }
 setInterval(() => {
@@ -194,7 +271,9 @@ setInterval(refresh, 5000);
 """
 
 
-def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    config: BridgeConfig, *, registry: AdapterRegistry | None = None
+) -> type[BaseHTTPRequestHandler]:
     """Create a read-only HTTP request handler bound to config."""
 
     class DashboardHandler(BaseHTTPRequestHandler):
@@ -202,13 +281,30 @@ def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
             # Keep stdout clean; dashboard HTTP logs are suppressed/handled by AuditLogger.
             return
 
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
+            self.send_header("Cache-Control", "no-store")
+
         def do_GET(self) -> None:  # noqa: N802
+            if not is_valid_loopback_host_header(self.headers.get("Host")):
+                body = json.dumps({"error": "Forbidden Host header"}).encode("utf-8")
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self._send_security_headers()
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
             path = self.path.split("?")[0]
             if path == "/":
                 body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -216,7 +312,7 @@ def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/status":
                 try:
-                    payload = asyncio.run(collect_dashboard_status(config))
+                    payload = asyncio.run(collect_dashboard_status(config, registry=registry))
                     status = HTTPStatus.OK
                 except Exception as exc:
                     get_audit_logger().record(
@@ -232,7 +328,7 @@ def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
                 body = json.dumps(payload, indent=2).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -249,13 +345,24 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
     request_queue_size = 32
 
 
+class LoopbackHTTPServerV6(LoopbackHTTPServer):
+    """IPv6 ThreadingHTTPServer for ::1 loopback binding."""
+
+    address_family = socket.AF_INET6
+
+
 def start_dashboard_server(
-    config: BridgeConfig, *, host: str = "127.0.0.1", port: int = 8765
+    config: BridgeConfig,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    registry: AdapterRegistry | None = None,
 ) -> ThreadingHTTPServer:
     """Bind the read-only dashboard strictly to a loopback host."""
     if host not in LOOPBACK_HOSTS:
         raise PolicyViolationError(f"Dashboard host must be loopback, got {host!r}")
-    return LoopbackHTTPServer((host, port), make_handler(config))
+    server_cls = LoopbackHTTPServerV6 if host == "::1" else LoopbackHTTPServer
+    return server_cls((host, port), make_handler(config, registry=registry))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -265,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
     cfg = BridgeConfig.from_env()
+    get_audit_logger().set_log_path(cfg.audit_log_path)
     server = start_dashboard_server(cfg, host=args.host, port=args.port)
     get_audit_logger().record(
         "dashboard.start",
