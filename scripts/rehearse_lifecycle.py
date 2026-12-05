@@ -76,23 +76,23 @@ def main() -> int:
             if not f_path.is_file() or sha256_file(f_path) != digest:
                 raise RuntimeError(f"Manifest checksum mismatch for {rel}")
 
-        # Install extracted release into isolated venv offline using cached wheels
+        # Install extracted release into isolated venv using shipped uv.lock (offline)
         venv_dir = rehearsal_root / "venv"
-        run(["uv", "venv", str(venv_dir), "--python", sys.executable], env=env)
-        venv_python = venv_dir / "bin" / "python"
+        sync_env = dict(env)
+        sync_env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
         run(
             [
                 "uv",
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
+                "sync",
+                "--frozen",
                 "--offline",
-                "--no-build-isolation",
-                str(shipped_dir),
+                "--python",
+                "/usr/bin/python3",
             ],
-            env=env,
+            cwd=shipped_dir,
+            env=sync_env,
         )
+        venv_python = venv_dir / "bin" / "python"
 
         # Verify version parity across VERSION, installed metadata, MCP capability, and dashboard
         parity_out = run(
@@ -136,22 +136,7 @@ def main() -> int:
         if dash_out != version:
             raise RuntimeError(f"Dashboard version mismatch: {dash_out} != {version}")
 
-        # Install dev test runner offline into rehearsal venv to run shipped tests cleanly
-        run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                "--offline",
-                "pytest",
-                "pytest-asyncio",
-                "pytest-randomly",
-                "pytest-reverse",
-            ],
-            env=env,
-        )
+        # Run shipped unit & fault tests from extracted archive using locked venv
         test_out = run(
             [
                 str(venv_python),
@@ -185,7 +170,7 @@ def main() -> int:
                 "--python",
                 str(venv_python),
                 "--offline",
-                "--no-build-isolation",
+                "--no-deps",
                 "--reinstall",
                 str(upgrade_src),
             ],
@@ -210,7 +195,7 @@ def main() -> int:
                 "--python",
                 str(venv_python),
                 "--offline",
-                "--no-build-isolation",
+                "--no-deps",
                 "--reinstall",
                 str(shipped_dir),
             ],
