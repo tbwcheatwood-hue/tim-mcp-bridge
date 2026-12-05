@@ -1,12 +1,12 @@
-# Stage 12 Production Deployment Plan (Awaiting Qualification PASS & Tim Sign-Off)
+# Stage 12 Production Deployment Plan (Qualification PASS — Awaiting Tim Sign-Off)
 
-**Status:** **ON HOLD** (`evidence/qualification_report.md` verdict is `HOLD` pending Stage 4/6/7/9 external gates) and awaiting Tim's explicit deployment approval. Do NOT modify host services or global configs until approved.
+**Status:** **Qualification `PASS`** (`evidence/qualification_report.md`) — awaiting Tim's explicit Stage 12 deployment approval. Do NOT modify host services or global configs until approved.
 
-## 1. Candidate Release Artifact
+## 1. Qualified Release Artifact
 - **Package / Version:** `tim-mcp-bridge` `0.1.0`
-- **Candidate Commit:** `9f1082d616eed074b9854d7ddb45e4b1551432b5`
+- **Qualified Candidate Commit:** `161ebcc5027b348bc093f694b7fc55c56884fb78`
 - **Archive Path:** `/home/livingroom/JAWBS/tim-mcp-bridge/dist/tim-mcp-bridge-0.1.0.tar.gz`
-- **Archive SHA-256:** `222a1e78f46dfeb88b21914fba30e51dc871cf80c9fddfe6141e427ee66c3ee5`
+- **Archive SHA-256:** `fb2115bfcd89129f7d026e7b16f7f1b3696f95a6cf32e3c9b424df2d43064fb5`
 - **Target Host & OS:** `livingroom-MS-7E51` (`Ubuntu 26.04.1 LTS x86_64`)
 
 ## 2. Least-Privilege & Configuration Preservation Plan
