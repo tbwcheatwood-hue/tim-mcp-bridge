@@ -51,20 +51,20 @@ def main(argv: list[str] | None = None) -> int:
     svc = MemoryService(args.db or cfg.memory_db_path)
 
     if args.command == "list-pending":
-        out = svc.list_proposals(status="pending", namespace=args.namespace)
-        sys.stdout.write(json.dumps(out, indent=2) + "\n")
+        pending = svc.list_proposals(status="pending", namespace=args.namespace)
+        sys.stdout.write(json.dumps(pending, indent=2) + "\n")
         return 0
     if args.command == "approve":
-        out = svc.approve_proposal(
+        approved = svc.approve_proposal(
             args.proposal_id, decided_by=args.by, decision_note=args.note
         )
-        sys.stdout.write(json.dumps(out, indent=2) + "\n")
+        sys.stdout.write(json.dumps(approved, indent=2) + "\n")
         return 0
     if args.command == "reject":
-        out = svc.reject_proposal(
+        rejected = svc.reject_proposal(
             args.proposal_id, decided_by=args.by, decision_note=args.note
         )
-        sys.stdout.write(json.dumps(out, indent=2) + "\n")
+        sys.stdout.write(json.dumps(rejected, indent=2) + "\n")
         return 0
     if args.command == "backup":
         dest = svc.backup_database(args.dest)

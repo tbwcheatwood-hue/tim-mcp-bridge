@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -158,27 +157,34 @@ def main() -> int:
 
         # Run shipped live integration tests if LM Studio is reachable
         integration_summary = "skipped: live LM Studio not reachable at 127.0.0.1:1234"
+        conn: http.client.HTTPConnection | None = None
         try:
-            with urllib.request.urlopen("http://127.0.0.1:1234/v1/models", timeout=1.5) as resp:
-                if resp.status == 200:
-                    int_out = run(
-                        [
-                            str(venv_python),
-                            "-m",
-                            "pytest",
-                            "-q",
-                            "-p",
-                            "no:randomly",
-                            "--basetemp",
-                            str(tmp_dir / "pytest_int"),
-                            "tests/integration",
-                        ],
-                        cwd=shipped_dir,
-                        env=env,
-                    )
-                    integration_summary = int_out.strip().splitlines()[-1]
-        except (urllib.error.URLError, TimeoutError, OSError):
+            conn = http.client.HTTPConnection("127.0.0.1", 1234, timeout=1.5)
+            conn.request("GET", "/v1/models")
+            resp = conn.getresponse()
+            if resp.status == 200:
+                resp.read()
+                int_out = run(
+                    [
+                        str(venv_python),
+                        "-m",
+                        "pytest",
+                        "-q",
+                        "-p",
+                        "no:randomly",
+                        "--basetemp",
+                        str(tmp_dir / "pytest_int"),
+                        "tests/integration",
+                    ],
+                    cwd=shipped_dir,
+                    env=env,
+                )
+                integration_summary = int_out.strip().splitlines()[-1]
+        except (http.client.HTTPException, TimeoutError, OSError):
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
         # Seed rehearsal SQLite DB before upgrade to verify persistence across upgrade & rollback
         rehearsal_db = rehearsal_root / "data" / "memory.db"

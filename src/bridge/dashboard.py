@@ -101,7 +101,8 @@ async def _collect_adapter_status(
     service_id: str, config: BridgeConfig, registry: AdapterRegistry
 ) -> dict[str, Any]:
     entry = registry.get(service_id)
-    assert entry is not None
+    if entry is None:
+        raise PolicyViolationError(f"Adapter {service_id!r} is not registered")
     adapter = entry.factory(config)
     if hasattr(adapter, "get_model_inventory"):
         health, inventory = await asyncio.gather(
