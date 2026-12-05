@@ -96,3 +96,15 @@ def test_audit_redacts_secrets_and_logs_only_to_stderr(
     assert entry["details"]["nested"]["api_key"] == "[REDACTED]"
     assert secret_tok not in redact_text(f"Bearer {secret_tok}")
     assert redact_value({"password": "123"})["password"] == "[REDACTED]"  # noqa: S105
+
+
+def test_server_handles_invalid_env_config_without_unhandled_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for F-002: invalid env vars return structured policy errors."""
+    from bridge.server import bridge_capabilities
+
+    monkeypatch.setenv("BRIDGE_MODE", "bogus")
+    res = bridge_capabilities()
+    assert res["status"] == "invalid_config"
+    assert "Invalid bridge mode" in res["error"]

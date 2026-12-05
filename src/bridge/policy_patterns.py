@@ -10,11 +10,11 @@ SECRET_KEY_RE = re.compile(
 )
 
 SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}"), "Basic [REDACTED]"),
+    (re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)\bBasic[ \t]+[A-Za-z0-9+/=]{8,}"), "Basic [REDACTED]"),
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|token|secret|password|passwd)\s*[:=]\s*['\"]?[^\s'\",;]{4,}"
+            r"(?i)\b(api[_-]?key|token|secret|password|passwd)[ \t]*[:=][ \t]*['\"]?[^\s'\",;]{4,}"
         ),
         r"\1=[REDACTED]",
     ),

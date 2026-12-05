@@ -123,3 +123,16 @@ def test_memory_admin_cli_workflow(
 
     assert admin_main(["--db", str(db), "backup", str(bak)]) == 0
     assert admin_main(["--db", str(db), "restore", str(bak)]) == 0
+
+
+def test_search_escapes_like_wildcards(tmp_path: Path) -> None:
+    """Regression test for F-001: % and _ in search queries must match literally."""
+    mem = MemoryService(tmp_path / "wild.db")
+    p1 = mem.propose(namespace="ns", operation="create", key="plain", value="hello world")
+    mem.approve_proposal(p1["proposal_id"], decided_by="tim")
+    p2 = mem.propose(namespace="ns", operation="create", key="pct", value="100% done")
+    mem.approve_proposal(p2["proposal_id"], decided_by="tim")
+
+    assert mem.search("ns", "%")["count"] == 1
+    assert mem.search("ns", "%")["records"][0]["key"] == "pct"
+    assert mem.search("ns", "_")["count"] == 0

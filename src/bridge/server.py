@@ -49,7 +49,20 @@ def _load_memory() -> MemoryService:
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def bridge_capabilities() -> dict[str, Any]:
     """Return bridge version, supported tools, allowlisted services, and live/simulated flags."""
-    config = BridgeConfig.from_env()
+    try:
+        config = BridgeConfig.from_env()
+    except (PolicyViolationError, ValueError) as exc:
+        get_audit_logger().record(
+            "mcp.bridge_capabilities",
+            outcome="invalid_config",
+            details={"error": str(exc)},
+        )
+        return {
+            "version": get_version(),
+            "transport": "stdio",
+            "status": "invalid_config",
+            "error": str(exc),
+        }
     return {
         "version": get_version(),
         "transport": "stdio",
@@ -75,8 +88,19 @@ def bridge_capabilities() -> dict[str, Any]:
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def service_status(service_id: str) -> dict[str, Any]:
     """Check read-only health of one explicitly allowlisted local service."""
-    config, adapter = _load_adapter()
     audit = get_audit_logger()
+    try:
+        config, adapter = _load_adapter()
+    except (PolicyViolationError, ValueError) as exc:
+        audit.record("mcp.service_status", outcome="invalid_config", details={"error": str(exc)})
+        return {
+            "service_id": str(service_id)[:64],
+            "status": "rejected",
+            "source": "policy",
+            "observed_at": None,
+            "simulated": False,
+            "error": str(exc),
+        }
     try:
         validated_id = validate_service_id(service_id)
     except PolicyViolationError as exc:
@@ -125,27 +149,30 @@ async def service_status(service_id: str) -> dict[str, Any]:
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def lm_studio_models() -> dict[str, Any]:
     """Return read-only LM Studio available and loaded model inventory."""
-    _, adapter = _load_adapter()
+    try:
+        _, adapter = _load_adapter()
+    except (PolicyViolationError, ValueError) as exc:
+        return {"service_id": "lm-studio", "status": "rejected", "error": str(exc)}
     return await adapter.get_model_inventory()
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
-    memory = _load_memory()
     try:
+        memory = _load_memory()
         return memory.search(namespace=namespace, query=query, limit=limit)
-    except PolicyViolationError as exc:
+    except (PolicyViolationError, ValueError) as exc:
         return {"error": str(exc), "namespace": str(namespace)[:64], "count": 0, "records": []}
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_get(namespace: str, record_id: str) -> dict[str, Any]:
     """Fetch one approved memory record by ID within one namespace (returned as untrusted data)."""
-    memory = _load_memory()
     try:
+        memory = _load_memory()
         return memory.get(namespace=namespace, record_id=record_id)
-    except PolicyViolationError as exc:
+    except (PolicyViolationError, ValueError) as exc:
         return {"found": False, "namespace": str(namespace)[:64], "record": None, "error": str(exc)}
 
 
@@ -160,8 +187,8 @@ def memory_propose(
     reason: str = "",
 ) -> dict[str, Any]:
     """Queue a memory create/update/delete proposal for mandatory human operator approval."""
-    memory = _load_memory()
     try:
+        memory = _load_memory()
         return memory.propose(
             namespace=namespace,
             operation=operation,
@@ -171,7 +198,7 @@ def memory_propose(
             source=source,
             reason=reason,
         )
-    except PolicyViolationError as exc:
+    except (PolicyViolationError, ValueError) as exc:
         return {"accepted": False, "status": "rejected", "error": str(exc)}
 
 

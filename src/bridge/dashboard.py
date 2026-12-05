@@ -215,9 +215,22 @@ def make_handler(config: BridgeConfig) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/status":
-                payload = asyncio.run(collect_dashboard_status(config))
+                try:
+                    payload = asyncio.run(collect_dashboard_status(config))
+                    status = HTTPStatus.OK
+                except Exception as exc:
+                    get_audit_logger().record(
+                        "dashboard.status",
+                        outcome="error",
+                        details={"error": str(exc)},
+                    )
+                    payload = {
+                        "error": "Internal status collection failure",
+                        "version": get_version(),
+                    }
+                    status = HTTPStatus.INTERNAL_SERVER_ERROR
                 body = json.dumps(payload, indent=2).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))

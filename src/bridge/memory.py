@@ -155,7 +155,13 @@ class MemoryService:
         if not isinstance(query, str):
             raise PolicyViolationError("query must be a string")
         bounded_limit = max(1, min(int(limit), 50))
-        pattern = f"%{query.strip()}%"
+        escaped = (
+            query.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
         with self._connect(readonly=True) as conn:
             rows = conn.execute(
                 """
@@ -163,7 +169,7 @@ class MemoryService:
                 FROM memory_records
                 WHERE namespace = ?
                   AND deleted_at IS NULL
-                  AND (key LIKE ? OR value LIKE ?)
+                  AND (key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\')
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
