@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 700" width="1180" height="700" role="img" aria-label="Architecture: the Gemini CLI, Freebuff and the IDE backend all spawn or drive the local stdio MCP bridge, which enforces path scoping, read-only policy and an audit ledger over the workspace.">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8b949e"/>
+    </marker>
+    <style>
+      .t  { font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .s  { font-family: ui-sans-serif, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .m  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #7ee787; }
+      .y  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d29922; }
+      .lbl{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; font-size: 11.5px; }
+    </style>
+  </defs>
+
+  <rect width="1180" height="700" fill="#0b0f14"/>
+
+  <text class="m" x="40" y="42" font-size="20" font-weight="700">tim-mcp-bridge</text>
+  <text class="s" x="212" y="42" font-size="14">one local MCP server, three independent clients</text>
+  <text class="s" x="40" y="64" font-size="12.5">stdio transport · no network listener · clients spawn it as a child process</text>
+
+  <!-- row 1: clients -->
+  <rect x="40" y="100" width="330" height="96" rx="12" fill="#161b22" stroke="#2f81f7" stroke-width="1.5"/>
+  <text class="t" x="60" y="132" font-size="15" font-weight="700">Gemini CLI</text>
+  <text class="m" x="60" y="156" font-size="12">gemini mcp list → Connected</text>
+  <text class="s" x="60" y="178" font-size="12">calls tools as the model works</text>
+
+  <rect x="425" y="100" width="330" height="96" rx="12" fill="#161b22" stroke="#2f81f7" stroke-width="1.5"/>
+  <text class="t" x="445" y="132" font-size="15" font-weight="700">Freebuff Desktop / CLI</text>
+  <text class="m" x="445" y="156" font-size="12">~/.agents/mcp.json</text>
+  <text class="s" x="445" y="178" font-size="12">independent tool discovery + calls</text>
+
+  <rect x="810" y="100" width="330" height="96" rx="12" fill="#161b22" stroke="#2f81f7" stroke-width="1.5"/>
+  <text class="t" x="830" y="132" font-size="15" font-weight="700">IDE backend + web app</text>
+  <text class="m" x="830" y="156" font-size="12">127.0.0.1:8787 · /api/mcp/call</text>
+  <text class="s" x="830" y="178" font-size="12">has its own MCP client</text>
+
+  <!-- arrows to bridge -->
+  <line x1="205" y1="196" x2="205" y2="234" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="590" y1="196" x2="590" y2="234" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="975" y1="196" x2="975" y2="234" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text class="lbl" x="212" y="222">spawn (stdio)</text>
+  <text class="lbl" x="597" y="222">spawn (stdio)</text>
+  <text class="lbl" x="830" y="222">spawn (stdio)</text>
+
+  <!-- bridge -->
+  <rect x="40" y="240" width="1100" height="98" rx="12" fill="#10261f" stroke="#2ea043" stroke-width="2"/>
+  <text class="t" x="60" y="274" font-size="17" font-weight="700">MCP server</text>
+  <text class="m" x="176" y="274" font-size="13">JSON-RPC · protocol 2025-11-25 · stdio</text>
+  <text class="s" x="60" y="298" font-size="12.5">17 tools: 13 read-only (always available) · 4 approval-gated (need approve=true and writes enabled)</text>
+  <text class="s" x="60" y="320" font-size="12.5">events, prompts and errors are structured results — a refusal is data, never a silent failure</text>
+
+  <line x1="425" y1="338" x2="425" y2="376" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="990" y1="338" x2="990" y2="376" stroke="#8b949e" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrow)"/>
+
+  <!-- policy -->
+  <rect x="40" y="382" width="770" height="118" rx="12" fill="#161b22" stroke="#d29922" stroke-width="1.5"/>
+  <text class="t" x="60" y="410" font-size="15" font-weight="700">Policy layer</text>
+  <text class="s" x="158" y="410" font-size="12">every tool goes through this, not just the UI</text>
+  <text class="y" x="60" y="436" font-size="12">path scoping · symlink and '..' denial · protected .env/.git/.venv</text>
+  <text class="y" x="60" y="458" font-size="12">read-only gate · kill switch · per-project write allowlist</text>
+  <text class="y" x="60" y="480" font-size="12">argv-only task runner (no shell) · timeouts · output caps</text>
+
+  <!-- ledger -->
+  <rect x="840" y="382" width="300" height="118" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text class="t" x="860" y="410" font-size="15" font-weight="700">Evidence</text>
+  <text class="s" x="946" y="410" font-size="12">append-only</text>
+  <text class="m" x="860" y="436" font-size="11.5">data/bridge_audit.jsonl</text>
+  <text class="s" x="860" y="454" font-size="11.5">every allow and deny</text>
+  <text class="m" x="860" y="476" font-size="11.5">data/bridge_runs.jsonl</text>
+  <text class="s" x="860" y="494" font-size="11.5">task output, exit code, timings</text>
+
+  <!-- arrows to capabilities -->
+  <line x1="162" y1="500" x2="162" y2="542" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="432" y1="500" x2="432" y2="542" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="702" y1="500" x2="702" y2="542" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- capabilities -->
+  <rect x="40" y="548" width="245" height="112" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text class="t" x="58" y="576" font-size="14" font-weight="700">Files &amp; Git</text>
+  <text class="m" x="58" y="600" font-size="11">ide_read_file</text>
+  <text class="m" x="58" y="618" font-size="11">ide_list_files / projects</text>
+  <text class="m" x="58" y="636" font-size="11">ide_git_status / diff</text>
+
+  <rect x="310" y="548" width="245" height="112" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text class="t" x="328" y="576" font-size="14" font-weight="700">Tasks &amp; servers</text>
+  <text class="m" x="328" y="600" font-size="11">ide_list_tasks</text>
+  <text class="m" x="328" y="618" font-size="11">ide_run_task</text>
+  <text class="m" x="328" y="636" font-size="11">ide_start/stop_server</text>
+
+  <rect x="580" y="548" width="245" height="112" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text class="t" x="598" y="576" font-size="14" font-weight="700">Loopback probes</text>
+  <text class="m" x="598" y="600" font-size="11">ide_status</text>
+  <text class="m" x="598" y="618" font-size="11">service_status</text>
+  <text class="m" x="598" y="636" font-size="11">lm_studio_models</text>
+
+  <!-- legend -->
+  <rect x="860" y="548" width="280" height="112" rx="12" fill="#0f141a" stroke="#30363d" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text class="t" x="878" y="576" font-size="13" font-weight="700">Nothing leaves the machine</text>
+  <text class="s" x="878" y="600" font-size="11.5">no listener, no database, no cloud call</text>
+  <text class="s" x="878" y="620" font-size="11.5">non-loopback service ids are refused</text>
+  <text class="s" x="878" y="640" font-size="11.5">read-only is the default everywhere</text>
+</svg>

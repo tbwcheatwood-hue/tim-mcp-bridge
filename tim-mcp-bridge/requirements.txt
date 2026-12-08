@@ -1,0 +1,7 @@
+# Bridge runtime (installed into tim-mcp-bridge/.venv).
+# Pinned to the official Python MCP SDK; the server supports both the 1.x
+# FastMCP API and the 2.x MCPServer API.
+mcp>=1.2,<3
+
+# Tests only.
+pytest>=8,<9

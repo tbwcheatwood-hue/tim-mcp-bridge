@@ -1,20 +1,30 @@
+# virtualenvs and caches
 .venv/
+**/.venv/
 __pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
+**/__pycache__/
+*.pyc
 .pytest_cache/
-.pytest_tmp/
-.rehearsal_tmp/
-.ruff_cache/
-dist/
-build/
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
+**/.pytest_cache/
+.mypy_cache/
+
+# runtime evidence: audit and run ledgers are produced locally, never committed
+data/
+/data/
+
+# secrets and key material
 .env
-*.key
+*.env
+!*.env.example
 *.pem
+*.key
+
+# databases and logs
+*.db
+*.sqlite
+*.log
+
+# editors
+.DS_Store
+.idea/
+.vscode/
