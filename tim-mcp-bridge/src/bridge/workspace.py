@@ -1,0 +1,918 @@
+"""Workspace access for the Tim MCP bridge.
+
+Every path is resolved under one workspace root and refused if it escapes that
+root, is a secret file, or lives in a VCS/build directory. Write and execute
+tools are refused unless the bridge runs with ``BRIDGE_READ_ONLY=false`` *and*
+the caller passes ``approve=true``; writes are additionally limited to the
+projects named by ``BRIDGE_WRITE_ALLOW``. Nothing here fabricates a result: a
+tool either observed the real thing or it reports why it could not.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+VERSION = "1.0.0"
+BRIDGE_NAME = "tim-mcp-bridge"
+
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".cache",
+        "release",
+        "out",
+        "build",
+        "dist",
+    }
+)
+PROTECTED_FILES = frozenset({".env"})
+ENV_TEMPLATE_SUFFIXES = frozenset({"example", "sample", "template"})
+PROTECTED_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+PROJECT_MARKERS = (
+    ".git",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "Makefile",
+    "requirements.txt",
+    "index.html",
+    ".sln",
+)
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_READ_BYTES = 262_144
+MAX_WRITE_BYTES = 1_048_576
+MAX_TREE_ENTRIES = 300
+MAX_TREE_DEPTH = 4
+MAX_TASK_SECONDS = 300
+MAX_OUTPUT_CHARS = 20_000
+
+CHILD_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+class BridgeError(Exception):
+    """A refusal or failure that is reported to the client, never hidden."""
+
+    def __init__(self, message: str, code: str = "BRIDGE_ERROR") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _truthy(value: str | None, default: bool) -> bool:
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_protected(rel: tuple[str, ...]) -> bool:
+    """True for secret files, VCS/build directories and key material."""
+    lowered = tuple(part.lower() for part in rel)
+    if not lowered:
+        return False
+    if any(part in SKIP_DIRS for part in lowered):
+        return True
+    name = lowered[-1]
+    if name in PROTECTED_FILES:
+        return True
+    if name.startswith(".env."):
+        return name.rsplit(".", 1)[-1] not in ENV_TEMPLATE_SUFFIXES
+    return name.endswith(PROTECTED_SUFFIXES)
+
+
+def _default_root() -> Path:
+    configured = os.environ.get("BRIDGE_WORKSPACE")
+    if configured and configured.strip():
+        return Path(configured).expanduser()
+    # tim-mcp-bridge/src/bridge/workspace.py -> workspace root
+    return Path(__file__).resolve().parents[3]
+
+
+class Workspace:
+    """The only thing the bridge tools touch."""
+
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        read_only: bool | None = None,
+        kill_switch: bool | None = None,
+        write_allow: tuple[str, ...] | None = None,
+        ide_url: str | None = None,
+    ) -> None:
+        self.root = Path(root or _default_root()).expanduser().resolve()
+        if not self.root.is_dir():
+            raise BridgeError(f"workspace root is not a directory: {self.root}", "WORKSPACE_MISSING")
+        self.read_only = (
+            _truthy(os.environ.get("BRIDGE_READ_ONLY"), True) if read_only is None else read_only
+        )
+        self.kill_switch = (
+            _truthy(os.environ.get("BRIDGE_KILL_SWITCH"), False)
+            if kill_switch is None
+            else kill_switch
+        )
+        if write_allow is None:
+            raw = os.environ.get("BRIDGE_WRITE_ALLOW", "mcp-integration-test")
+            write_allow = tuple(part.strip() for part in raw.split(",") if part.strip())
+        self.write_allow = tuple(write_allow)
+        self.ide_url = (ide_url or os.environ.get("BRIDGE_IDE_URL") or "http://127.0.0.1:8787").rstrip("/")
+        data_dir = os.environ.get("BRIDGE_DATA_DIR")
+        self.data = Path(data_dir).expanduser().resolve() if data_dir else self.root / "data"
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.audit_path = self.data / "bridge_audit.jsonl"
+        self.runs_path = self.data / "bridge_runs.jsonl"
+        self.servers_path = self.data / "bridge_servers.json"
+        self.started_at = time.time()
+        self.max_task_seconds = MAX_TASK_SECONDS
+
+    # -- identity / policy ---------------------------------------------------
+    def policy(self) -> dict[str, Any]:
+        return {
+            "read_only": self.read_only,
+            "kill_switch": self.kill_switch,
+            "write_allow": list(self.write_allow),
+            "workspace_root": str(self.root),
+            "ide_url": self.ide_url,
+        }
+
+    def _audit(self, tool: str, verdict: str, details: dict[str, Any] | None = None) -> None:
+        record = {
+            "at": utc_now(),
+            "tool": tool,
+            "verdict": verdict,
+            "details": details or {},
+            "pid": os.getpid(),
+        }
+        try:
+            with self.audit_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    def _require_live(self, tool: str, *, write: bool) -> None:
+        if self.kill_switch:
+            self._audit(tool, "DENY", {"code": "KILL_SWITCH"})
+            raise BridgeError("bridge kill switch is engaged; nothing was run", "KILL_SWITCH")
+        if write and self.read_only:
+            self._audit(tool, "DENY", {"code": "READ_ONLY"})
+            raise BridgeError(
+                "the bridge is in read-only mode; start it with BRIDGE_READ_ONLY=false to write",
+                "READ_ONLY",
+            )
+
+    def _require_approval(self, tool: str, approve: bool, target: str) -> None:
+        if not approve:
+            self._audit(tool, "DENY", {"code": "APPROVAL_REQUIRED", "target": target})
+            raise BridgeError(
+                f"{tool} changes the machine; repeat the call with approve=true to allow {target}",
+                "APPROVAL_REQUIRED",
+            )
+        self._audit(tool, "ALLOW", {"target": target})
+
+    # -- path scoping --------------------------------------------------------
+    def resolve(self, raw: str | None) -> Path:
+        """Resolve ``raw`` inside the workspace root, or refuse."""
+        if raw is None or not str(raw).strip():
+            return self.root
+        text = str(raw)
+        if "\x00" in text:
+            raise BridgeError("path contains a NUL byte", "PATH_DENIED")
+        candidate = Path(text).expanduser()
+        target = candidate if candidate.is_absolute() else self.root / candidate
+        resolved = target.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise BridgeError("path escapes the workspace root", "PATH_DENIED")
+        rel = resolved.relative_to(self.root).parts
+        if is_protected(rel):
+            raise BridgeError("path is protected (secret or VCS/build directory)", "PATH_DENIED")
+        return resolved
+
+    def relative(self, path: Path) -> str:
+        rel = path.relative_to(self.root)
+        return "." if str(rel) == "." else rel.as_posix()
+
+    def _require_write_scope(self, tool: str, path: Path, approve: bool) -> None:
+        self._require_live(tool, write=True)
+        rel = path.relative_to(self.root).parts
+        if not rel:
+            raise BridgeError("refusing to write the workspace root", "PATH_DENIED")
+        if self.write_allow and rel[0] not in self.write_allow:
+            self._audit(tool, "DENY", {"code": "WRITE_SCOPE", "path": str(rel[0])})
+            raise BridgeError(
+                "writes are limited to: " + ", ".join(self.write_allow),
+                "WRITE_SCOPE",
+            )
+        self._require_approval(tool, approve, self.relative(path))
+
+    # -- read-only tools -----------------------------------------------------
+    def read_file(self, path: str) -> dict[str, Any]:
+        self._require_live("ide_read_file", write=False)
+        target = self.resolve(path)
+        if not target.is_file():
+            raise BridgeError(f"not a file: {self.relative(target)}", "NOT_A_FILE")
+        size = target.stat().st_size
+        with target.open("rb") as handle:
+            blob = handle.read(MAX_READ_BYTES + 1)
+        truncated = len(blob) > MAX_READ_BYTES
+        blob = blob[:MAX_READ_BYTES]
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeDecodeError:
+            raise BridgeError(
+                f"{self.relative(target)} is not UTF-8 text (binary file, {size} bytes)",
+                "BINARY_FILE",
+            ) from None
+        result = {
+            "path": self.relative(target),
+            "absolute_path": str(target),
+            "bytes": size,
+            "lines": text.count("\n") + (0 if text.endswith("\n") else 1 if text else 0),
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "truncated": truncated,
+            "content": text,
+            "read_at": utc_now(),
+        }
+        self._audit("ide_read_file", "ALLOW", {"path": result["path"], "bytes": size})
+        return result
+
+    def list_files(self, directory: str | None = None, depth: int = 1) -> dict[str, Any]:
+        self._require_live("ide_list_files", write=False)
+        base = self.resolve(directory)
+        if not base.is_dir():
+            raise BridgeError(f"not a directory: {self.relative(base)}", "NOT_A_DIRECTORY")
+        limit = max(0, min(int(depth), MAX_TREE_DEPTH))
+        entries: list[dict[str, Any]] = []
+        queue: list[tuple[Path, int]] = [(base, 0)]
+        while queue and len(entries) < MAX_TREE_ENTRIES:
+            current, level = queue.pop(0)
+            try:
+                children = sorted(current.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+            except OSError as exc:
+                entries.append({"path": self.relative(current), "error": str(exc)[:200]})
+                continue
+            for child in children:
+                rel_parts = child.relative_to(self.root).parts
+                if child.is_dir() and child.name.lower() in SKIP_DIRS:
+                    entries.append({"path": self.relative(child), "type": "dir", "skipped": True})
+                    continue
+                if child.is_file() and is_protected(rel_parts):
+                    entries.append({"path": self.relative(child), "type": "file", "skipped": True})
+                    continue
+                if child.is_dir():
+                    entries.append({"path": self.relative(child), "type": "dir"})
+                    if level < limit:
+                        queue.append((child, level + 1))
+                else:
+                    try:
+                        size = child.stat().st_size
+                    except OSError:
+                        size = None
+                    entries.append({"path": self.relative(child), "type": "file", "bytes": size})
+        return {
+            "directory": self.relative(base),
+            "depth": limit,
+            "count": len(entries),
+            "truncated": len(entries) >= MAX_TREE_ENTRIES,
+            "entries": entries,
+        }
+
+    def list_projects(self) -> dict[str, Any]:
+        self._require_live("ide_list_projects", write=False)
+        projects: list[dict[str, Any]] = []
+        for child in sorted(self.root.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir() or child.name.startswith(".") or child.name.lower() in SKIP_DIRS:
+                continue
+            markers = [marker for marker in PROJECT_MARKERS if (child / marker).exists()]
+            if not markers:
+                continue
+            kind = "unknown"
+            if "package.json" in markers and "electron.vite.config.ts" in _names(child):
+                kind = "electron"
+            elif "package.json" in markers:
+                kind = "node"
+            elif "pyproject.toml" in markers:
+                kind = "python"
+            elif "Cargo.toml" in markers:
+                kind = "rust"
+            elif "go.mod" in markers:
+                kind = "go"
+            elif "index.html" in markers:
+                kind = "static-web"
+            projects.append(
+                {
+                    "name": child.name,
+                    "path": child.name,
+                    "kind": kind,
+                    "markers": markers,
+                    "git": (child / ".git").exists(),
+                    "last_modified": datetime.fromtimestamp(
+                        child.stat().st_mtime, UTC
+                    ).isoformat(timespec="seconds"),
+                }
+            )
+        return {
+            "workspace": str(self.root),
+            "count": len(projects),
+            "projects": projects,
+        }
+
+    def system_status(self) -> dict[str, Any]:
+        self._require_live("system_status", write=False)
+        load = os.getloadavg() if hasattr(os, "getloadavg") else (None, None, None)
+        usage = shutil.disk_usage(self.root)
+        memory: dict[str, Any] = {}
+        try:
+            info: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                key, _, rest = line.partition(":")
+                value = rest.strip().split(" ")[0]
+                if value.isdigit():
+                    info[key] = int(value)
+            total, available = info.get("MemTotal"), info.get("MemAvailable")
+            if total and available:
+                memory = {
+                    "total_mb": round(total / 1024),
+                    "available_mb": round(available / 1024),
+                    "used_percent": round(100 * (total - available) / total, 1),
+                }
+        except OSError:
+            memory = {}
+        return {
+            "os": platform.platform(),
+            "distribution": _distribution(),
+            "kernel": platform.release(),
+            "machine": platform.machine(),
+            "hostname": platform.node(),
+            "user": os.environ.get("USER") or os.environ.get("LOGNAME"),
+            "python": platform.python_version(),
+            "python_executable": sys.executable,
+            "node": _first_line(["node", "--version"]),
+            "git": _first_line(["git", "--version"]),
+            "gemini_cli": shutil.which("gemini"),
+            "workspace_root": str(self.root),
+            "disk": {
+                "total_gb": round(usage.total / 1024**3, 1),
+                "free_gb": round(usage.free / 1024**3, 1),
+                "used_percent": round(100 * usage.used / usage.total, 1),
+            },
+            "memory": memory,
+            "load": {"1m": load[0], "5m": load[1], "15m": load[2]},
+            "uptime_seconds": round(time.time() - self.started_at, 1),
+            "policy": self.policy(),
+            "observed_at": utc_now(),
+        }
+
+    def ide_status(self) -> dict[str, Any]:
+        self._require_live("ide_status", write=False)
+        result: dict[str, Any] = {"url": self.ide_url, "reachable": False}
+        payload, error = self._http_json(f"{self.ide_url}/api/health", timeout=2.5)
+        if payload is None:
+            result["error"] = error
+            result["hint"] = "start it with ./scripts/run_ide.sh (127.0.0.1:8787)"
+            return result
+        result.update(
+            {
+                "reachable": True,
+                "version": payload.get("version"),
+                "mode": payload.get("mode"),
+                "simulated": payload.get("simulated"),
+                "policy": payload.get("policy"),
+                "bridge": payload.get("bridge"),
+                "features": payload.get("features"),
+                "repo_root": payload.get("repo_root"),
+            }
+        )
+        return result
+
+    def service_status(self, service_id: str) -> dict[str, Any]:
+        """Probe a loopback service; refuse anything that is not loopback."""
+        self._require_live("service_status", write=False)
+        raw = str(service_id or "").strip()
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"http", "https"}:
+            return {
+                "service_id": raw,
+                "status": "rejected",
+                "source": "policy",
+                "reason": "only http(s) loopback services can be probed",
+            }
+        if host not in LOOPBACK_HOSTS:
+            self._audit("service_status", "DENY", {"code": "NON_LOOPBACK", "host": host})
+            return {
+                "service_id": raw,
+                "status": "rejected",
+                "source": "policy",
+                "reason": "only loopback hosts are allowed",
+            }
+        payload, error = self._http_json(raw, timeout=2.5)
+        if payload is None:
+            return {
+                "service_id": raw,
+                "status": "unreachable",
+                "source": "network",
+                "error": error,
+                "observed_at": utc_now(),
+            }
+        return {
+            "service_id": raw,
+            "status": "ok",
+            "source": "network",
+            "http_status": 200,
+            "payload": payload,
+            "observed_at": utc_now(),
+        }
+
+    def lm_studio_models(self) -> dict[str, Any]:
+        self._require_live("lm_studio_models", write=False)
+        base = os.environ.get("BRIDGE_LM_STUDIO_URL", "http://127.0.0.1:1234/v1").rstrip("/")
+        payload, error = self._http_json(f"{base}/models", timeout=2.5)
+        if payload is None:
+            return {"base_url": base, "status": "unavailable", "error": error}
+        models = [
+            item.get("id")
+            for item in payload.get("data", [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+        return {"base_url": base, "status": "ok", "count": len(models), "models": models}
+
+    def git_status(self, project: str | None = None) -> dict[str, Any]:
+        self._require_live("ide_git_status", write=False)
+        cwd = self.resolve(project)
+        if not (cwd / ".git").exists():
+            raise BridgeError(f"{self.relative(cwd)} is not a git repository", "NOT_A_REPO")
+        status = self._git(["status", "--porcelain=v1", "--branch"], cwd)
+        files = [line for line in status.splitlines() if line.strip()]
+        head = files[0] if files and files[0].startswith("##") else None
+        return {
+            "project": self.relative(cwd),
+            "branch": head[3:] if head else None,
+            "clean": len(files) - (1 if head else 0) == 0,
+            "changed": len(files) - (1 if head else 0),
+            "entries": files[1:] if head else files,
+            "observed_at": utc_now(),
+        }
+
+    def git_diff(self, project: str | None = None, path: str | None = None) -> dict[str, Any]:
+        self._require_live("ide_git_diff", write=False)
+        cwd = self.resolve(project)
+        if not (cwd / ".git").exists():
+            raise BridgeError(f"{self.relative(cwd)} is not a git repository", "NOT_A_REPO")
+        args = ["diff", "--no-color", "--stat", "--patch"]
+        if path:
+            args += ["--", self.relative(self.resolve(Path(project or ".") / path))]
+        diff = self._git(args, cwd)
+        truncated = len(diff) > MAX_OUTPUT_CHARS
+        return {
+            "project": self.relative(cwd),
+            "bytes": len(diff),
+            "truncated": truncated,
+            "diff": diff[:MAX_OUTPUT_CHARS],
+            "observed_at": utc_now(),
+        }
+
+    def list_tasks(self, project: str | None = None) -> dict[str, Any]:
+        self._require_live("ide_list_tasks", write=False)
+        base = self.resolve(project)
+        if not base.is_dir():
+            raise BridgeError(f"not a directory: {self.relative(base)}", "NOT_A_DIRECTORY")
+        tasks = self._discover(base)
+        return {
+            "project": self.relative(base),
+            "count": len(tasks),
+            "tasks": [
+                {"name": name, "kind": spec["kind"], "command": " ".join(shlex.quote(a) for a in spec["argv"])}
+                for name, spec in sorted(tasks.items())
+            ],
+        }
+
+    def read_output(self, run_id: str) -> dict[str, Any]:
+        self._require_live("ide_read_output", write=False)
+        wanted = str(run_id or "").strip()
+        if not wanted:
+            raise BridgeError("run_id is required", "INVALID_ARGUMENT")
+        for line in reversed(self._read_lines(self.runs_path)):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if record.get("run_id") != wanted:
+                continue
+            if record.get("kind") == "server":
+                log_path = self.data / "servers" / f"{wanted}.log"
+                tail = ""
+                if log_path.is_file():
+                    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+                        tail = handle.read()[-MAX_OUTPUT_CHARS:]
+                record = dict(record)
+                record["log"] = tail
+            return record
+        raise BridgeError(f"unknown run_id: {wanted}", "RUN_NOT_FOUND")
+
+    # -- write / execute tools ----------------------------------------------
+    def write_file(self, path: str, content: str, *, approve: bool) -> dict[str, Any]:
+        target = self.resolve(path)
+        self._require_write_scope("ide_write_file", target, approve)
+        blob = str(content).encode("utf-8")
+        if len(blob) > MAX_WRITE_BYTES:
+            raise BridgeError(f"content exceeds {MAX_WRITE_BYTES} bytes", "TOO_LARGE")
+        created = not target.exists()
+        before = target.read_text(encoding="utf-8", errors="replace") if not created else ""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+        self._audit(
+            "ide_write_file",
+            "ALLOW",
+            {"path": self.relative(target), "bytes": len(blob), "created": created},
+        )
+        return {
+            "path": self.relative(target),
+            "absolute_path": str(target),
+            "bytes": len(blob),
+            "created": created,
+            "sha256": hashlib.sha256(blob).hexdigest(),
+            "lines_before": before.count("\n"),
+            "lines_after": str(content).count("\n"),
+            "written_at": utc_now(),
+        }
+
+    def run_task(
+        self,
+        *,
+        project: str | None,
+        task: str,
+        approve: bool,
+        timeout_seconds: int = 120,
+    ) -> dict[str, Any]:
+        cwd = self.resolve(project)
+        if not cwd.is_dir():
+            raise BridgeError(f"not a directory: {self.relative(cwd)}", "NOT_A_DIRECTORY")
+        self._require_live("ide_run_task", write=True)
+        self._require_write_scope("ide_run_task", cwd / "placeholder", approve)
+        tasks = self._discover(cwd)
+        if task not in tasks:
+            raise BridgeError(
+                f"unknown task {task!r}; available: " + (", ".join(sorted(tasks)) or "none"),
+                "TASK_NOT_FOUND",
+            )
+        spec = tasks[task]
+        budget = max(1, min(int(timeout_seconds or 120), self.max_task_seconds))
+        return self._execute(
+            spec["argv"],
+            cwd=cwd,
+            timeout=budget,
+            label=f"{self.relative(cwd)}:{task}",
+            tool="ide_run_task",
+            kind="task",
+        )
+
+    def start_server(
+        self,
+        *,
+        project: str | None,
+        task: str,
+        approve: bool,
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        cwd = self.resolve(project)
+        if not cwd.is_dir():
+            raise BridgeError(f"not a directory: {self.relative(cwd)}", "NOT_A_DIRECTORY")
+        self._require_live("ide_start_server", write=True)
+        self._require_write_scope("ide_start_server", cwd / "placeholder", approve)
+        tasks = self._discover(cwd)
+        if task not in tasks:
+            raise BridgeError(
+                f"unknown task {task!r}; available: " + (", ".join(sorted(tasks)) or "none"),
+                "TASK_NOT_FOUND",
+            )
+        spec = tasks[task]
+        run_id = f"run-{int(time.time())}-{os.urandom(3).hex()}"
+        logs = self.data / "servers"
+        logs.mkdir(parents=True, exist_ok=True)
+        log_path = logs / f"{run_id}.log"
+        handle = log_path.open("wb")
+        try:
+            process = subprocess.Popen(  # noqa: S603 - argv comes from task discovery
+                spec["argv"],
+                cwd=str(cwd),
+                env=self._child_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            handle.close()
+        record = {
+            "run_id": run_id,
+            "kind": "server",
+            "label": f"{self.relative(cwd)}:{task}",
+            "command": spec["argv"],
+            "cwd": self.relative(cwd),
+            "pid": process.pid,
+            "port": int(port) if port else None,
+            "log_path": str(log_path),
+            "started_at": utc_now(),
+        }
+        self._append(self.runs_path, record)
+        servers = self._read_servers()
+        servers.append(record)
+        self._write_servers(servers)
+        self._audit("ide_start_server", "ALLOW", {"run_id": run_id, "pid": process.pid})
+        time.sleep(0.4)
+        alive = process.poll() is None
+        return {
+            **record,
+            "status": "started" if alive else "exited",
+            "exit_code": None if alive else process.returncode,
+        }
+
+    def stop_server(self, *, pid: int, approve: bool) -> dict[str, Any]:
+        self._require_live("ide_stop_server", write=True)
+        self._require_approval("ide_stop_server", approve, f"pid {pid}")
+        if pid in {os.getpid(), os.getppid()}:
+            raise BridgeError("refusing to stop the bridge itself", "PID_DENIED")
+        servers = self._read_servers()
+        match = next((item for item in servers if int(item.get("pid", -1)) == int(pid)), None)
+        if match is None:
+            raise BridgeError(
+                f"pid {pid} was not started by this bridge; refusing to signal it",
+                "PID_NOT_TRACKED",
+            )
+        try:
+            process_group = os.getpgid(int(pid))
+        except ProcessLookupError:
+            return {"pid": pid, "status": "already_stopped", "observed_at": utc_now()}
+        if process_group != int(pid):
+            raise BridgeError("refusing to signal a process group it does not own", "PID_DENIED")
+        os.killpg(process_group, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.killpg(process_group, signal.SIGKILL)
+        self._write_servers([item for item in servers if int(item.get("pid", -1)) != int(pid)])
+        self._audit("ide_stop_server", "ALLOW", {"pid": pid})
+        return {"pid": pid, "status": "stopped", "observed_at": utc_now()}
+
+    # -- internals -----------------------------------------------------------
+    def _child_env(self) -> dict[str, str]:
+        env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["BRIDGE_MODE"] = "live"
+        return env
+
+    def _discover(self, base: Path) -> dict[str, dict[str, Any]]:
+        tasks: dict[str, dict[str, Any]] = {}
+        package = base / "package.json"
+        if package.is_file():
+            try:
+                manifest = json.loads(package.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                manifest = {}
+            for name, body in sorted((manifest.get("scripts") or {}).items()):
+                if isinstance(body, str) and name:
+                    tasks[f"npm:{name}"] = {
+                        "kind": "npm",
+                        "argv": ["npm", "run", name],
+                        "description": body[:200],
+                    }
+        makefile = base / "Makefile"
+        if makefile.is_file():
+            try:
+                text = makefile.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            for line in text.splitlines():
+                match = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*):(?!=)", line)
+                if match:
+                    target = match.group(1)
+                    tasks[f"make:{target}"] = {"kind": "make", "argv": ["make", target]}
+        if any((base / name).is_dir() for name in ("tests", "test")) or (
+            base / "pyproject.toml"
+        ).is_file():
+            tasks["pytest"] = {"kind": "python", "argv": [*self._python(base), "-m", "pytest", "-q"]}
+        if (base / "pyproject.toml").is_file():
+            tasks["compile"] = {
+                "kind": "python",
+                "argv": [*self._python(base), "-m", "compileall", "-q", "."],
+            }
+        scripts_dir = base / "scripts"
+        if scripts_dir.is_dir():
+            for script in sorted(scripts_dir.glob("*.sh"))[:20]:
+                tasks[f"script:{script.stem}"] = {"kind": "script", "argv": ["bash", script.name]}
+        return tasks
+
+    def _python(self, base: Path) -> list[str]:
+        for candidate in (base / ".venv" / "bin" / "python", self.root / ".venv" / "bin" / "python"):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return [str(candidate)]
+        return [sys.executable or "python3"]
+
+    def _execute(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout: int,
+        label: str,
+        tool: str,
+        kind: str,
+    ) -> dict[str, Any]:
+        run_id = f"run-{int(time.time())}-{os.urandom(3).hex()}"
+        started = time.perf_counter()
+        status = "completed"
+        exit_code: int | None = None
+        stdout = ""
+        stderr = ""
+        try:
+            completed = subprocess.run(  # noqa: S603 - argv comes from task discovery
+                argv,
+                cwd=str(cwd),
+                env=self._child_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                start_new_session=True,
+                check=False,
+            )
+            exit_code = completed.returncode
+            stdout, stderr = completed.stdout or "", completed.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            status = "timed_out"
+            stdout = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        except FileNotFoundError as exc:
+            status = "command_missing"
+            stderr = str(exc)
+        duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        record = {
+            "run_id": run_id,
+            "kind": kind,
+            "label": label,
+            "command": argv,
+            "cwd": self.relative(cwd),
+            "status": status,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "stdout": stdout[-MAX_OUTPUT_CHARS:],
+            "stderr": stderr[-MAX_OUTPUT_CHARS:],
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+            "finished_at": utc_now(),
+        }
+        self._append(self.runs_path, record)
+        self._audit(
+            tool,
+            "ALLOW",
+            {"run_id": run_id, "status": status, "exit_code": exit_code, "label": label},
+        )
+        return record
+
+    def _git(self, args: list[str], cwd: Path) -> str:
+        try:
+            completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                ["git", *args],
+                cwd=str(cwd),
+                env=self._child_env(),
+                capture_output=True,
+                text=True,
+                timeout=25,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BridgeError(f"git failed: {exc}", "GIT_FAILED") from exc
+        if completed.returncode != 0:
+            raise BridgeError(
+                f"git {' '.join(args)} failed: {completed.stderr.strip()[:300]}",
+                "GIT_FAILED",
+            )
+        return completed.stdout
+
+    def _http_json(self, url: str, *, timeout: float) -> tuple[dict[str, Any] | None, str | None]:
+        host = (urlsplit(url).hostname or "").lower()
+        if host not in LOOPBACK_HOSTS:
+            return None, "refused: only loopback hosts are probed"
+        try:
+            request = Request(url, headers={"Accept": "application/json"}, method="GET")
+            with urlopen(request, timeout=timeout) as response:  # noqa: S310 - loopback only
+                body = response.read(MAX_READ_BYTES)
+            parsed = json.loads(body.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - any failure is reported, not hidden
+            return None, f"{exc.__class__.__name__}: {exc}"[:300]
+        if not isinstance(parsed, dict):
+            return None, "service returned non-object JSON"
+        return parsed, None
+
+    def _read_lines(self, path: Path) -> list[str]:
+        if not path.is_file():
+            return []
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+
+    def _append(self, path: Path, record: dict[str, Any]) -> None:
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    def _read_servers(self) -> list[dict[str, Any]]:
+        if not self.servers_path.is_file():
+            return []
+        try:
+            parsed = json.loads(self.servers_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+    def _write_servers(self, servers: list[dict[str, Any]]) -> None:
+        try:
+            self.servers_path.write_text(json.dumps(servers, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _names(directory: Path) -> set[str]:
+    try:
+        return {child.name for child in directory.iterdir()}
+    except OSError:
+        return set()
+
+
+def _first_line(argv: list[str]) -> str | None:
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed argv
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=7,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    line = (completed.stdout or completed.stderr or "").strip().splitlines()
+    return line[0] if line else None
+
+
+def _distribution() -> str | None:
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        return None
+    return None
+
+
+__all__ = [
+    "BRIDGE_NAME",
+    "BridgeError",
+    "VERSION",
+    "Workspace",
+    "is_protected",
+    "utc_now",
+]

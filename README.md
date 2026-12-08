@@ -1,203 +1,300 @@
+# tim-mcp-bridge
+
+**A local [MCP](https://modelcontextprotocol.io) server that gives AI assistants the real contents of your workspace — not their memory of it.**
+
+![MCP protocol 2025-11-25](https://img.shields.io/badge/MCP_2025--11--25-2ea043?style=flat-square)
+![17 tools](https://img.shields.io/badge/tools-17-2f81f7?style=flat-square)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
+![stdio transport](https://img.shields.io/badge/transport-stdio-8b949e?style=flat-square)
+![read-only by default](https://img.shields.io/badge/read--only-default-d29922?style=flat-square)
+
 <p align="center">
-  <img src="docs/images/hero_banner.png" alt="Tim AI Lab — MCP Bridge Architecture" width="100%">
+  <img src="docs/images/ide-workbench.png" alt="The MCP IDE workbench: the bridge reports LIVE over stdio, read-only is ON, the real bridge sources are listed, and README.md is open but LOCKED (READ-ONLY)." width="900">
 </p>
 
-<h1 align="center">tim-mcp-bridge</h1>
-
-<p align="center">
-  <strong>Hardened local Gemini CLI + LM Studio MCP bridge with read-only adapters, approval-gated SQLite shared memory, and a loopback observability dashboard.</strong>
-</p>
-
-<p align="center">
-  <code>Version: 0.1.0</code> &bull;
-  <code>Python &gt;= 3.12</code> &bull;
-  <code>Transport: Local stdio</code> &bull;
-  <code>Tests: 52/52 Passing (3 Orders)</code> &bull;
-  <code>Stage 11: PASS</code> &bull;
-  <code>Stage 12: Deployed</code>
-</p>
+<p align="center"><em>The bundled IDE showing a live bridge: <code>tim-mcp-bridge v1.0.0 · LIVE</code>, <code>stdio (local)</code>, <code>READ-ONLY ON</code>, and the real source tree of this repository — with <code>README.md</code> open but <strong>locked</strong>.</em></p>
 
 ---
 
-## Overview & Design Principles
+## Why this exists
 
-`tim-mcp-bridge` gives **Gemini CLI** a safe, verifiable, server-enforced way to inspect approved local services, store human-approved project facts across sessions, and monitor health & redacted audit events—without exposing arbitrary command execution, unrestricted filesystem access, or silent mock fallbacks.
+An assistant that cannot read your repository will still answer confidently about it. The usual fix is to paste files into a chat, which is slow, lossy and stale. MCP solves the shape of the problem: a server exposes tools, the client's model calls them. But two things usually go wrong in practice:
 
-- **Read-Only First:** Local inspection tools (`bridge_capabilities`, `service_status`, `lm_studio_models`, `memory_search`, `memory_get`) never mutate state; `memory_propose` writes only to a pending queue awaiting human operator approval.
-- **Strict Service Independence:** Local inference (**LM Studio** on `http://127.0.0.1:1234`) remains completely independent of Gemini—no chat/completion proxying, no model load/unload mutations, and `~/.lmstudio/mcp.json` is never auto-wired.
-- **Server-Side Enforcement:** Gemini CLI project config uses `"trust": false` and an explicit `"includeTools"` allowlist as defense-in-depth, while every allowlist, loopback check, secret filter, byte cap, timeout, and write gate is enforced in Python inside `src/bridge/`.
-- **Zero Silent Fallbacks:** `BRIDGE_MODE=live` (default) never falls back to simulated fixtures when a local service is stopped or unreachable—it returns honest `unreachable`, `unauthorized`, or `malformed` states.
+1. **The tools are unverified.** A config file and a green "Connected" badge prove a process started — not that a tool returned anything real.
+2. **The permissions live in the wrong place.** If the client is the only thing enforcing read-only, any second client bypasses it.
 
----
+This project is a small, dependency-light answer to both: one stdio server that every assistant can attach to, with **policy enforced inside the server**, and a probe that performs a genuine MCP handshake and real tool calls so "it works" is a measurement rather than a hope.
 
-## Architecture & Security Boundaries
+## What it is
+
+- A **stdio MCP server** (`mcp` Python SDK). No HTTP listener, no database, no daemon — clients spawn it, speak JSON-RPC over stdin/stdout, and it exits.
+- **17 tools** over the workspace: project discovery, file reads, Git status and diffs, task discovery and execution, dev-server control, and loopback service probes.
+- **Read-only by default.** 13 tools are always available; 4 require both `approve=true` *and* a bridge started with writes enabled, further limited to an allowlist of project directories.
+- **Structured refusals.** A denied call returns `{"ok": false, "error": {"code": "READ_ONLY", ...}}` — the model reads a reason instead of guessing at an exception.
+- **An audit trail.** Every allow and deny is appended to `data/bridge_audit.jsonl`; every task run to `data/bridge_runs.jsonl`.
+- A **bundled read-only IDE** (FastAPI + a single HTML page) so you can watch the same tools being called from a UI, and a set of scripts that verify and operate the whole thing.
+
+It is deliberately not a chat app, not a replacement IDE, and not a second assistant. It is the shared access layer between the assistants you already use.
+
+## Architecture
 
 <p align="center">
-  <img src="docs/images/security_architecture.png" alt="Server-Side Security Boundaries & Trust Zones" width="100%">
+  <img src="docs/images/architecture.svg" alt="Three clients — Gemini CLI, Freebuff, and the IDE backend — each spawn the same stdio MCP server, which routes every tool through a policy layer and writes an append-only audit ledger." width="1000">
 </p>
 
-```mermaid
-flowchart LR
-    CLI["Gemini CLI Operator<br/>(project trust: false)"] -->|"stdio JSON-RPC<br/>(stdout protocol only)"| SRV["bridge.server<br/>MCP Tool Registry &amp; Policy"]
-    SRV --> POL["bridge.policy<br/>Service Allowlist &amp; Loopback HTTP"]
-    SRV --> REG["bridge.adapters.registry<br/>Pluggable Adapter Registry"]
-    REG --> LMS["LMStudioAdapter<br/>/v1/models &amp; /api/v0/models"]
-    SRV --> MEM["bridge.memory<br/>SQLite WAL + Proposal Queue"]
-    OP["Human Operator<br/>(tim-mcp-memory-admin CLI)"] -->|"Approve / Reject / Backup"| MEM
-    ACT["bridge.actions<br/>(Disabled by Default)"] -.->|"preview &rarr; approve &rarr; execute"| MEM
-    SRV -->|"Redacted JSONL (0600)"| AUD["bridge.audit<br/>stderr + shared audit.jsonl"]
-    AUD --> DASH["bridge.dashboard<br/>127.0.0.1 Read-Only UI"]
-    LMS -->|"HTTP GET (trust_env=False)"| LOCAL["LM Studio<br/>http://127.0.0.1:1234"]
-```
+Three clients, one server, and the policy sits in the middle:
 
-### Enforced Controls
+| Client | How it reaches the bridge |
+| --- | --- |
+| **Gemini CLI** | `~/.gemini/settings.json` → spawns `scripts/run_bridge.sh` |
+| **Freebuff** Desktop / CLI | `~/.agents/mcp.json` → spawns the same launcher |
+| **IDE backend** | its own MCP client in `src/ide_server/bridge.py`, via `POST /api/mcp/call` |
 
-| Layer | Security & Reliability Guarantees | Implementation |
-|---|---|---|
-| **Transport & Protocol** | Local `stdio` only; `stdout` strictly reserved for MCP JSON-RPC frames; `stderr` + shared `audit.jsonl` (`0600`) redacted; survives `stderr` `OSError`. | [`server.py`](src/bridge/server.py), [`audit.py`](src/bridge/audit.py) |
-| **Network & Input Policy** | Regex `service_id` allowlist; loopback-only URLs (`127.0.0.1`, `::1`, `localhost`) with `allow_path=False` on base endpoints; `follow_redirects=False`; `trust_env=False` (blocks `HTTP_PROXY` hijacking); strict timeouts & streaming `max_bytes` caps; redacted tool errors. | [`policy.py`](src/bridge/policy.py), [`policy_patterns.py`](src/bridge/policy_patterns.py) |
-| **Pluggable Adapters** | Independently removable via `AdapterRegistry` (`BRIDGE_DISABLED_ADAPTERS` or removing adapter module); read-only `LMStudioAdapter` enforces `int` coercion, `truncated` indicator (`>100` models), field redaction, and `untrusted_data: true`. | [`adapters/registry.py`](src/bridge/adapters/registry.py), [`adapters/lm_studio.py`](src/bridge/adapters/lm_studio.py) |
-| **Shared SQLite Memory** | Namespace isolation; `schema_migrations`; secret rejection in `key`, `value`, `source`, and `reason`; key-match verification on `update`/`delete` approvals (blocks key-spoofing); schema-validated online `backup`/`restore`; percent-encoded read-only URIs; skips repeated `_migrate()` write locks. | [`memory.py`](src/bridge/memory.py), [`memory_admin.py`](src/bridge/memory_admin.py) |
-| **Controlled Actions** | Disabled by default (`BRIDGE_READ_ONLY=1`, `BRIDGE_ACTIONS_ENABLED=0`, `BRIDGE_KILL_SWITCH=0`). Enforces separate `preview()` → `approve()` → `execute()` workflow, argument-bound HMAC-SHA256 one-time tokens, expiry, hourly quotas, cancellation, and authenticated idempotency replay. | [`actions.py`](src/bridge/actions.py) |
-| **Observability Dashboard** | Loopback-only (`127.0.0.1` / `::1` `AF_INET6`); `Host` header validation (`403` DNS-rebinding block); `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `CSP`; dynamic tool permissions; shared cross-process audit feed; `inFlight` JS poll guard. | [`dashboard.py`](src/bridge/dashboard.py) |
-| **Remote Access (Stage 8)** | **Disabled by default** — no remote Streamable HTTP listener is enabled or exposed. | [`docs/operations.md`](docs/operations.md) |
+Because each client spawns its own short-lived child process, they never contend for a port, a lock or a socket. They share the *machine*, not a server instance. Every client sees the same files and the same Git state, and all of them get the same answer from the policy layer.
 
----
+## See it running
 
-## Live Observability Dashboard
+The tool runner below executed `bridge_capabilities()` against the live bridge through the IDE's own MCP client — a real verdict of `ALLOW`, a real latency, and the response body straight off the wire:
 
-The read-only web UI separates `live`, `simulated`, `stale` (`>30s`), `unavailable`, and `disconnected` states, renders live adapter latency and loaded models, displays effective tool permissions, and streams recent redacted audit events without ever exposing raw tokens or sensitive memory values.
-
-### Live Healthy State
 <p align="center">
-  <img src="docs/images/dashboard_live.png" alt="Live Observability Dashboard rendered in Firefox" width="100%">
+  <img src="docs/images/mcp-tool-run.png" alt="IDE MCP sandbox: verdict ALLOW, latency 312.8 ms, and the JSON response showing mode LIVE, simulated false, transport stdio, read_only_mode true." width="1000">
 </p>
 
-### Disconnected & Auto-Reconnecting State
+The sandbox on its own, with the enforced allowlist and the staged read-only adapters:
+
 <p align="center">
-  <img src="docs/images/dashboard_disconnected.png" alt="Dashboard Disconnected and Reconnecting State rendered in Firefox" width="100%">
+  <img src="docs/images/mcp-sandbox.png" alt="IDE MCP sandbox panel: interactive tool runner restricted to an allowlist, mechanical fault injection modes, and staged read-only adapters." width="1000">
 </p>
 
----
+Note the `simulated: false` and `mode: LIVE` fields in every response. The bridge never fabricates a result: a tool either observed the real thing or reported why it could not.
 
-## MCP Tools & Operator CLIs
+## Quick start
 
-### Exposed MCP Tools (`bridge.server`)
-
-| Tool | Scope | Mutating? | Description |
-|---|---|---|---|
-| `bridge_capabilities` | Metadata & policy flags | No | Reports version (`0.1.0`), `live`/`simulated` mode, `read_only_mode`, `actions_enabled`, `kill_switch_active`, active adapters, and supported tools. |
-| `service_status` | Allowlisted health check | No | Queries allowlisted service health (e.g. `lm-studio`); rejects unknown IDs, URLs, paths, and shell metacharacters. |
-| `lm_studio_models` | Local model inventory | No | Read-only `GET /api/v0/models` reporting loaded/available models tagged `untrusted_data: true`, with `truncated` and `raw_total_count`. |
-| `memory_search` | Namespace-scoped read | No | Escaped `LIKE` search across active records in a single project namespace (`untrusted_data: true`). |
-| `memory_get` | Namespace-scoped read | No | Fetches one active record by `(namespace, record_id)` (`untrusted_data: true`). |
-| `memory_propose` | Proposal queue only | Queue-only | Queues a `create`, `update`, or `delete` proposal with `status="pending"`; never mutates `memory_records`. |
-
-### Operator-Only CLIs (Never Exposed as MCP Tools)
-
-- **`tim-mcp-memory-admin`** (`python -m bridge.memory_admin`): `list-pending`, `approve`, `reject`, `backup`, `restore`.
-- **`tim-mcp-dashboard`** (`python -m bridge.dashboard --host 127.0.0.1 --port 8765`): Starts the loopback-only read-only dashboard.
-
----
-
-## Quick Start & Usage
-
-### 1. Run Locally from Repository Checkout
+Requires Python 3.10+ and `git`. No Node, no build step.
 
 ```bash
-cd /home/livingroom/JAWBS/tim-mcp-bridge
+git clone https://github.com/tbwcheatwood-hue/tim-mcp-bridge.git
+cd tim-mcp-bridge
 
-# Verify project-scoped Gemini CLI MCP discovery (trust: false)
-gemini mcp list
+# the bridge's own virtualenv
+python3 -m venv tim-mcp-bridge/.venv
+tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.txt
 
-# Start the local read-only observability dashboard (http://127.0.0.1:8765/)
-.venv/bin/tim-mcp-dashboard --host 127.0.0.1 --port 8765
+# what tools does it expose, under what policy?
+./scripts/run_bridge.sh --selftest
 
-# Inspect and approve pending shared memory proposals
-.venv/bin/tim-mcp-memory-admin list-pending
-.venv/bin/tim-mcp-memory-admin approve <proposal_id> --by tim
+# prove it actually speaks MCP and the tools return live data
+./scripts/mcp_probe.py
 ```
 
-### 2. Run from Stage 12 Production Install (`~/apps/tim-mcp-bridge/current`)
+`mcp_probe.py` is the point of the whole exercise: it spawns the bridge exactly as a client does, runs the JSON-RPC handshake, lists the tools and calls the read-only ones. Expected tail:
+
+```
+[ OK ] initialize: tim-mcp-bridge 1.0.0, protocol 2025-11-25
+[ OK ] capabilities: tools, resources, prompts
+[ OK ] tools/list: 17 tools
+[ OK ] bridge_health: live=LIVE simulated=False
+         ide_reachable=False read_only=True workspace=/path/to/workspace
+[ OK ] bridge_capabilities: live=LIVE simulated=False
+         tools=17 read_only=True kill_switch=False
+RESULT: handshake, discovery and every call succeeded
+```
+
+`ide_reachable` is `false` until you start the IDE backend (next section) — that is a real observation, not a failure of the bridge.
+
+### Optional: the IDE backend
 
 ```bash
-# Start deployed read-only dashboard bound to persistent production data
-BRIDGE_MEMORY_DB="$HOME/apps/tim-mcp-bridge/data/memory.db" \
-BRIDGE_AUDIT_LOG="$HOME/apps/tim-mcp-bridge/data/audit.jsonl" \
-  "$HOME/apps/tim-mcp-bridge/current/.venv/bin/tim-mcp-dashboard" --host 127.0.0.1 --port 8765
-
-# Online SQLite backup & restore
-"$HOME/apps/tim-mcp-bridge/current/.venv/bin/tim-mcp-memory-admin" \
-  --db "$HOME/apps/tim-mcp-bridge/data/memory.db" backup "$HOME/backups/memory.db.bak"
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-ide.txt
+./scripts/run_ide.sh          # http://127.0.0.1:8787
 ```
 
-### 3. Desktop Shortcut
+It binds to loopback only and refuses to start on any other host. With it running, `ide_status` reports reachable and the screenshots above are what you see.
 
-A desktop launcher is installed for one-click access to the deployed dashboard:
-- **Desktop Entry:** `~/Desktop/Tim-MCP-Bridge.desktop` & `~/.local/share/applications/tim-mcp-bridge.desktop`
-- **Launcher Script:** `~/.local/bin/tim-mcp-bridge-launch` (starts `tim-mcp-dashboard` on `127.0.0.1:8765` if not already listening and opens the browser)
-- **Icon:** [`docs/images/tim-mcp-bridge.svg`](docs/images/tim-mcp-bridge.svg) → `~/.local/share/icons/hicolor/scalable/apps/tim-mcp-bridge.svg`
+## Tools
 
-### 4. Environment Flags & Kill Switch
+The workspace root is whatever `BRIDGE_WORKSPACE` points at. Paths are always workspace-relative.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `BRIDGE_MODE` | `live` | `live` (never falls back to mocks) or `simulated` (explicit offline simulation) |
-| `BRIDGE_READ_ONLY` | `1` | Enforces read-only mode across controlled actions |
-| `BRIDGE_ACTIONS_ENABLED` | `0` | Must be explicitly enabled alongside `BRIDGE_READ_ONLY=0` for action execution |
-| `BRIDGE_KILL_SWITCH` | `0` | Immediately halts all controlled action execution (`1`) |
-| `LM_STUDIO_ENDPOINT` | `http://127.0.0.1:1234` | Loopback-only base URL (no path prefix, query, or credentials) |
-| `BRIDGE_DISABLED_ADAPTERS` | `""` | Comma-separated adapter IDs to disable cleanly at startup |
-| `BRIDGE_MEMORY_DB` | `./data/memory.db` (or XDG data) | SQLite shared memory database path |
-| `BRIDGE_AUDIT_LOG` | `<db_dir>/audit.jsonl` | Shared redacted JSONL audit log path (`0600`) |
+### Read-only — always available
 
----
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `bridge_health` | — | liveness, policy, workspace root, IDE reachability |
+| `bridge_capabilities` | — | version, transport, policy, exact tool list |
+| `system_status` | — | OS, kernel, Python, Git, disk, memory, load |
+| `ide_status` | — | health of the IDE backend at `BRIDGE_IDE_URL` |
+| `ide_list_projects` | — | project directories with kind, markers, Git presence |
+| `ide_list_files` | `directory?`, `depth?` | a bounded tree (depth ≤ 4, 300 entries) |
+| `ide_read_file` | `path` | UTF-8 content, byte count, SHA-256, truncation flag |
+| `ide_list_tasks` | `project?` | discovered tasks (npm scripts, make targets, pytest) |
+| `ide_git_status` | `project?` | branch, changed-file count, porcelain entries |
+| `ide_git_diff` | `project?`, `path?` | diffstat plus unified diff |
+| `ide_read_output` | `run_id` | a stored run result or a started server's log |
+| `service_status` | `service_id` | one loopback HTTP service probe |
+| `lm_studio_models` | — | models served on `127.0.0.1:1234`, if any |
 
-## Verification, Audit & Qualification Evidence
+### Approval-gated — `approve=true` **and** writes enabled
 
-All checks were executed against the frozen release candidate (`161ebcc5027b348bc093f694b7fc55c56884fb78`, archive SHA-256 `fb2115bfcd89129f7d026e7b16f7f1b3696f95a6cf32e3c9b424df2d43064fb5`):
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `ide_write_file` | `path`, `content`, `approve` | create/overwrite, allowlisted projects only |
+| `ide_run_task` | `project?`, `task`, `approve`, `timeout_seconds?` | run a *discovered* task, capture exit code |
+| `ide_start_server` | `project?`, `task`, `approve`, `port?` | start a task detached, log to `data/servers/` |
+| `ide_stop_server` | `pid`, `approve` | stop a server this bridge started |
 
-- **Multi-Order Test Suite (`52/52` Passing):**
-  - `50` unit & fault-injection tests (simulated mode, loopback fault sandbox, idempotency/HMAC tamper/expiry, SQLite key-spoof & backup/restore, Node VM DOM/XSS checks) + `2` live `stdio` MCP integration tests against `http://127.0.0.1:1234`.
-  - Passed in **Normal** (`6.17s`), **Reverse** (`--reverse`, `5.81s`), and **Seeded Random** (`--randomly-seed=20261205`, `5.79s`) orders.
-- **Static, Type & Dependency Security Scanners (Exit `0`):** `ruff`, `bandit` (`0` issues in `src/`, `0` Medium/High in `src/`+`scripts/`), `pip-audit --local` (`0` vulnerabilities), `mypy` (`0` errors across 16 source files), and `scripts/security_audit.py` (`0` findings).
-- **Live End-to-End Verification:**
-  - **Gemini CLI `0.72.0`:** `gemini mcp list` (`Connected`), Stages 4–5 tool calls (`bridge_capabilities`, `service_status`, `lm_studio_models`) matching direct `curl`, and Stage 6 memory proposal → out-of-band approval → fresh restart retrieval → approved deletion across 3 CLI sessions.
-  - **Real Headless Browser E2E:** Mozilla Firefox `161.0.1` via `geckodriver` verified live DOM rendering, loaded models, shared audit events, `0` console/page errors, and transition to `disconnected` on server stop.
-- **Clean-Directory Release Rehearsal & Stage 12 Install:** Verified `31/31` `MANIFEST.json` checksums, offline locked `uv sync`, `0.1.0 → 0.1.1rc0 → 0.1.0` rollback with SQLite persistence & dashboard parity, and all 5 post-install production health checks.
+`ide_run_task` does not take a command line. It takes the name of a task that was *discovered* in the project, so arbitrary shell execution is not an MCP tool. There is no shell: argv is built by the bridge and passed to `subprocess` without `shell=True`.
 
-### Documentation & Evidence Ledger
-- Architecture & Threat Model: [`docs/architecture.md`](docs/architecture.md)
-- Operations & Remote Access Policy: [`docs/operations.md`](docs/operations.md)
-- Permissions & Security Boundaries: [`docs/permissions.md`](docs/permissions.md)
-- Baseline Inventory: [`evidence/baseline_inventory.md`](evidence/baseline_inventory.md)
-- Live Gemini CLI & Firefox Verification: [`evidence/live_verification.md`](evidence/live_verification.md)
-- Independent Audit Ledger (`F-001`–`F-003`, `AUD-F01`–`AUD-F15`): [`evidence/audit_ledger.md`](evidence/audit_ledger.md)
-- Stage 11 Qualification Report (`PASS`): [`evidence/qualification_report.md`](evidence/qualification_report.md)
-- Stage 12 Deployment Plan & Report: [`evidence/deployment_plan.md`](evidence/deployment_plan.md) & [`evidence/deployment_report.md`](evidence/deployment_report.md)
+## Configuration
 
----
+Policy is environment, not a config file the model can edit.
 
-## Repository Layout
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `BRIDGE_READ_ONLY` | `true` | blocks every write/execute tool |
+| `BRIDGE_KILL_SWITCH` | `false` | refuses every tool except `bridge_health` |
+| `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | comma-separated top-level projects writes may touch |
+| `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see |
+| `BRIDGE_IDE_URL` | `http://127.0.0.1:8787` | IDE backend probed by `ide_status` |
+| `BRIDGE_DATA_DIR` | `<workspace>/data` | where the audit and run ledgers are written |
 
-```text
-tim-mcp-bridge/
-├── .gemini/settings.json          # Project-scoped Gemini CLI config (trust: false, includeTools)
-├── GEMINI.md                      # Non-negotiable project operating & security rules
-├── VERSION                        # Single-source-of-truth version (0.1.0)
-├── pyproject.toml & uv.lock       # Locked Python >=3.12 dependencies
-├── src/bridge/
-│   ├── server.py                  # Hardened local stdio MCP server
-│   ├── policy.py & policy_patterns.py # Allowlists, loopback HTTP, secret patterns
-│   ├── audit.py                   # Redacted stderr + shared JSONL audit logger
-│   ├── adapters/
-│   │   ├── registry.py            # Pluggable AdapterRegistry (independently removable)
-│   │   └── lm_studio.py           # Read-only LM Studio health & inventory adapter
-│   ├── memory.py & memory_admin.py # SQLite WAL shared memory, proposal queue, backup/restore
-│   ├── actions.py                 # Disabled-by-default preview/approve/execute controller
-│   └── dashboard.py               # Loopback read-only HTTP observability dashboard
-├── tests/{unit,fault,integration}/ # 52 automated unit, fault, and live stdio tests
-├── scripts/                       # build_release.py, rehearse_lifecycle.py, security_audit.py
-├── docs/                          # Architecture, operations, permissions, & docs/images/*
-└── evidence/                      # Baseline, live verification, audit ledger, qualification & deploy reports
+Clients are configured to spawn `scripts/run_bridge.sh`, which sets `PYTHONPATH` and the policy defaults. Keep it that way: Gemini CLI blocks dangerous environment overrides such as `PYTHONPATH` inside its own settings file, so putting them in the launcher is what makes the integration work at all.
+
+## Client setup
+
+### Gemini CLI
+
+Add the server to `~/.gemini/settings.json` (back it up first):
+
+```json
+{
+  "mcpServers": {
+    "tim-bridge": {
+      "command": "/absolute/path/to/tim-mcp-bridge/scripts/run_bridge.sh",
+      "args": [],
+      "env": {
+        "BRIDGE_WORKSPACE": "/absolute/path/to/workspace",
+        "BRIDGE_READ_ONLY": "true",
+        "BRIDGE_WRITE_ALLOW": "mcp-integration-test",
+        "BRIDGE_IDE_URL": "http://127.0.0.1:8787"
+      }
+    }
+  }
+}
 ```
+
+Verify — and note that `Connected` is a necessary but insufficient signal:
+
+```bash
+gemini mcp list          # ✓ tim-bridge: ... (stdio) - Connected
+gemini -p "Use the tim-bridge MCP tool bridge_health and report policy and IDE reachability." \
+  --allowed-mcp-server-names tim-bridge
+```
+
+### Freebuff
+
+Freebuff reads `~/.agents/mcp.json` (shared by Desktop and CLI, project `.agents/mcp.json` overrides it):
+
+```json
+{
+  "mcpServers": {
+    "tim-bridge": {
+      "type": "stdio",
+      "command": "/absolute/path/to/tim-mcp-bridge/scripts/run_bridge.sh",
+      "args": [],
+      "env": { "BRIDGE_READ_ONLY": "true", "BRIDGE_WRITE_ALLOW": "mcp-integration-test" }
+    }
+  }
+}
+```
+
+Desktop keeps its own approvals separately in `~/.freebuff/mcp.json`. That file only appears after you approve the server once in **Integrations → Custom → Review → "Run it and show me its tools"**. Its absence means "not approved yet", not "misconfigured" — nothing starts until you approve it.
+
+### Verify everything at once
+
+```bash
+./scripts/mcp_doctor.sh
+```
+
+Checks the launcher, the real MCP handshake, the write policy in both client configs, the IDE service and its bind address, Gemini's server list, and Freebuff's config. Exit code `0` means healthy.
+
+## Write access is off by default
+
+Writes are prepared, not enabled. When you *do* want a controlled target:
+
+```bash
+./scripts/mcp_write_toggle.sh status             # what is in effect now
+./scripts/mcp_write_toggle.sh enable --i-authorize   # writes ON, one project only
+./scripts/mcp_write_toggle.sh disable            # back to read-only
+```
+
+Three independent gates then apply: write mode enabled, the project in `BRIDGE_WRITE_ALLOW`, and `approve=true` on the individual call. The toggle refuses to enable without the explicit flag, and never widens the scope.
+
+## Security model
+
+There is no listening socket. The bridge reads stdin and writes stdout; the only network calls it makes are loopback probes it is explicitly asked for. These refusals were taken from live MCP calls (see `data/bridge_audit.jsonl`):
+
+| Attempt | Result |
+| --- | --- |
+| `ide_write_file` while read-only | `{"ok": false, "error": {"code": "READ_ONLY"}}` |
+| `ide_read_file` with `../../../etc/passwd` | `PATH_DENIED` (escapes workspace root) |
+| `ide_read_file` on `.env`, `.git`, `.venv`, `*.pem` | `PATH_DENIED` (protected) |
+| `service_status` on `169.254.169.254` | `rejected: only loopback hosts are allowed` |
+| `ide_run_task` with `task="rm -rf /"` | `TASK_NOT_FOUND` (must be a discovered task) |
+| `ide_stop_server` on an untracked pid | `PID_NOT_TRACKED` (never signals foreign processes) |
+
+Defences worth naming explicitly:
+
+- **Symlinks are resolved** before the containment check, so a link inside the workspace pointing outside cannot be used to escape it.
+- **Task iteration** comes from parsing `package.json`, `Makefile`, `pyproject.toml` and `scripts/*.sh` — never from model input.
+- **Child processes get a minimal environment**, and server processes are only ever signalled if this bridge started them.
+- **Sizes are capped** (256 KiB read, 1 MiB write, 20 000 chars of output, 300 s task timeout) so a single call cannot exhaust the context window.
+
+## Testing
+
+```bash
+tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # bridge
+.venv/bin/python -m pytest tests/ide_server -q                       # IDE backend
+```
+
+- **14 bridge contract tests** — real files, real subprocesses: traversal and secret denial, approval and read-only refusals, write-scope enforcement, a real `pytest` run through `ide_run_task`, kill-switch behaviour, and audit-ledger content.
+- **65 IDE backend tests** — path scoping, the action gate, API integration, memory, and a live MCP call test.
+
+Both suites run on the standard library plus what the two requirement files declare. No mocks stand in for hardware or for the MCP transport.
+
+TypeScript and Rust checks do not apply: there is no TypeScript or Rust component in this repository.
+
+## Layout
+
+```
+.
+├── tim-mcp-bridge/            # the MCP server package
+│   ├── src/bridge/server.py   #   tool surface (17 tools)
+│   ├── src/bridge/workspace.py#   path scoping, policy, audit, execution
+│   └── tests/                 #   contract tests
+├── src/ide_server/            # read-only IDE backend (FastAPI) + its MCP client
+├── tests/ide_server/          # IDE backend tests
+├── tim_lab_mcp_ide.html       # the single-page IDE UI
+├── scripts/
+│   ├── run_bridge.sh          # launcher every client spawns
+│   ├── run_ide.sh             # IDE backend launcher
+│   ├── mcp_probe.py           # real MCP handshake + real tool calls
+│   ├── mcp_doctor.sh          # one-command health check
+│   ├── mcp_write_toggle.sh    # controlled write access (off by default)
+│   └── gemini-bridge          # Gemini with the bridge and a working model
+├── docs/images/               # screenshots and the architecture diagram
+├── START_HERE.md              # operator guide: open, start, check, reconnect
+├── GEMINI_STARTUP_PROMPT.md   # paste into Gemini at session start
+├── FREEBUFF_MAINTENANCE_PROMPT.md
+└── AGENTS.md                  # how this repo is built and tested
+```
+
+## Limitations
+
+Being precise about what this does **not** do:
+
+- **Browser Gemini cannot use it.** Google's web app only accepts a public HTTPS MCP URL; it cannot spawn a local stdio process or reach `127.0.0.1`. Only the CLI works, which is where the model's tool calls actually happen.
+- **Free tier quota is per model.** During development, `gemini-3.8-flash` and `gemini-3.1-pro` were exhausted (`429 … limit: 0`) while `gemini-3-flash-preview` still answered. `scripts/gemini-bridge` pins a model for exactly this reason; the quota itself is Google's to change.
+- **The IDE page loads Tailwind and Google Fonts from CDNs.** The backend and the MCP path are entirely local, but the UI is not offline-capable.
+- **Write access is implemented and tested but deliberately left off.** `enable --i-authorize` is the only thing that changes that.
+- The IDE backend's Gemini chat panel is optional and separate from the MCP path; this repository's focus is the bridge, not the chat UI.

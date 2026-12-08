@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Start Gemini CLI in this workspace with the bridge available and a model that
+# still has free-tier quota left.
+#
+#   scripts/gemini-bridge              # interactive session
+#   scripts/gemini-bridge -p "..."     # headless, all extra args pass through
+#
+# Why this exists: `gemini` on its own defaults to "auto", which can pick a
+# model that is out of free-tier quota for the day (429). This pins a model that
+# was verified to answer and to call MCP tools.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${GEMINI_BRIDGE_MODEL:-gemini-3-flash-preview}"
+
+cd "$ROOT"
+exec gemini \
+  --model "$MODEL" \
+  --allowed-mcp-server-names tim-bridge \
+  "$@"

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tim-mcp-bridge"
+version = "1.0.0"
+description = "Tim's local MCP bridge: workspace, IDE and task tools over stdio MCP"
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.2,<3"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9"]
+
+[project.scripts]
+tim-mcp-bridge = "bridge.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
