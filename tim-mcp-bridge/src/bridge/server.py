@@ -15,6 +15,7 @@ Policy comes from the environment:
     BRIDGE_WRITE_ALLOW comma-separated project names writes are limited to
     BRIDGE_ALLOWED_OPERATIONS comma-separated build operations in coding mode
     BRIDGE_WORKSPACE   workspace root (default: the repo this file lives in)
+    BRIDGE_PROJECT_CONFIG optional JSON file selecting one project root and approved tasks
 """
 
 from __future__ import annotations
@@ -353,6 +354,7 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 "version": VERSION,
                 "transport": "stdio",
                 "workspace_root": str(ws.root),
+                "project_root": str(ws.root),
                 "policy": ws.policy(),
                 "ide": {"url": ide.get("url"), "reachable": ide.get("reachable")},
                 "supported_tools": list(SUPPORTED_TOOLS),
@@ -383,6 +385,7 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 "prompts": ["workflow_guide"] if workflow_prompt_registered else [],
                 "sdk": sdk_report(),
                 "workspace_root": str(ws.root),
+                "project_root": str(ws.root),
                 "tools_detail": [
                     {
                         "name": name,

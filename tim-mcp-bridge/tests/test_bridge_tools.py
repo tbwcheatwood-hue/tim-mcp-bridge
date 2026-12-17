@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -139,3 +140,158 @@ def test_audit_ledger_records_refusals(root: Path):
     ledger = ws.audit_path.read_text(encoding="utf-8")
     assert "APPROVAL_REQUIRED" in ledger
     assert "DENY" in ledger
+
+
+def _write_config(root: Path, project_root: str, tasks: dict) -> Path:
+    config = root / "bridge-config.json"
+    config.write_text(
+        json.dumps({"project_root": project_root, "tasks": tasks}),
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_project_config_scopes_writes_and_uses_only_configured_tasks(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tasks = {
+        "build": {"argv": [sys.executable, "-c", "print('build-ok')"], "cwd": "."},
+        "test": {"argv": [sys.executable, "-c", "print('test-ok')"], "cwd": "."},
+    }
+    config = _write_config(root, "app", tasks)
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", str(config))
+    monkeypatch.setenv("BRIDGE_WRITE_ALLOW", "mcp-integration-test")
+
+    ws = Workspace(root=root, read_only=False, kill_switch=False)
+    assert ws.root == (root / "app").resolve()
+    assert ws.policy()["project_root"] == str((root / "app").resolve())
+    assert ws.write_allow == ()
+
+    written = ws.write_file("src/chess.py", "print('ok')\n", approve=True)
+    assert written["status"] == "written"
+    assert written["success"] is True
+    assert written["path"] == "src/chess.py"
+    assert written["project_root"] == str((root / "app").resolve())
+    assert written["created"] is True
+    assert ws.read_file("src/chess.py")["content"] == "print('ok')\n"
+
+    absolute_inside = ws.write_file(
+        str((root / "app" / "src" / "absolute.py").resolve()),
+        "VALUE = 1\n",
+        approve=True,
+    )
+    assert absolute_inside["path"] == "src/absolute.py"
+    assert absolute_inside["created"] is True
+
+    outside_before = (root / "outside" / "notes.txt").read_text(encoding="utf-8")
+    for bad_path in (
+        "../outside/notes.txt",
+        str(root / "outside" / "notes.txt"),
+    ):
+        with pytest.raises(BridgeError) as excinfo:
+            ws.write_file(bad_path, "overwrite\n", approve=True)
+        assert excinfo.value.code == "PATH_DENIED"
+    assert (root / "outside" / "notes.txt").read_text(encoding="utf-8") == outside_before
+
+    escape_file = root / "app" / "escape.txt"
+    escape_file.symlink_to(root / "outside" / "notes.txt")
+    with pytest.raises(BridgeError) as excinfo:
+        ws.write_file("escape.txt", "pwn\n", approve=True)
+    assert excinfo.value.code == "PATH_DENIED"
+    assert (root / "outside" / "notes.txt").read_text(encoding="utf-8") == outside_before
+
+    escape_dir = root / "app" / "escape-dir"
+    escape_dir.symlink_to(root / "outside", target_is_directory=True)
+    with pytest.raises(BridgeError) as excinfo:
+        ws.write_file("escape-dir/newdir/pwn.txt", "pwn\n", approve=True)
+    assert excinfo.value.code == "PATH_DENIED"
+    assert not (root / "outside" / "newdir").exists()
+
+    (root / "app" / "package.json").write_text(
+        '{"scripts": {"evil": "echo nope"}}\n', encoding="utf-8"
+    )
+    (root / "app" / "Makefile").write_text("evil:\n\techo nope\n", encoding="utf-8")
+    listed = ws.list_tasks(".")
+    assert {task["name"] for task in listed["tasks"]} == {"build", "test"}
+    with pytest.raises(BridgeError) as excinfo:
+        ws.run_task(project=".", task="evil", approve=True)
+    assert excinfo.value.code == "TASK_NOT_FOUND"
+
+    build = ws.run_task(project=".", task="build", approve=True, timeout_seconds=30)
+    assert build["task"] == "build"
+    assert build["status"] == "completed"
+    assert build["exit_code"] == 0
+    assert build["ok"] is True
+    assert build["timed_out"] is False
+    assert build["truncated"] is False
+    assert "build-ok" in build["stdout"]
+
+
+def test_configured_task_reports_failure_timeout_and_truncation(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tasks = {
+        "fail": {"argv": [sys.executable, "-c", "import sys; print('bad'); sys.exit(3)"]},
+        "big": {"argv": [sys.executable, "-c", "print('x' * 50000)"]},
+        "slow": {
+            "argv": [sys.executable, "-c", "import time; time.sleep(5)"],
+            "timeout_seconds": 1,
+        },
+    }
+    config = _write_config(root, "app", tasks)
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", str(config))
+    ws = Workspace(root=root, read_only=False, kill_switch=False)
+
+    failed = ws.run_task(project=".", task="fail", approve=True)
+    assert failed["status"] == "completed"
+    assert failed["exit_code"] == 3
+    assert failed["ok"] is False
+    assert "bad" in failed["stdout"]
+
+    big = ws.run_task(project=".", task="big", approve=True)
+    assert big["truncated"] is True
+    assert big["stdout_truncated"] is True
+    assert len(big["stdout"]) <= 20_000
+
+    slow = ws.run_task(project=".", task="slow", approve=True, timeout_seconds=30)
+    assert slow["status"] == "timed_out"
+    assert slow["timed_out"] is True
+    assert slow["ok"] is False
+    assert slow["exit_code"] is None
+
+
+def test_project_config_file_is_protected_from_writes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config = root / "app" / "bridge-config.json"
+    config.write_text(
+        json.dumps({"project_root": ".", "tasks": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", str(config))
+    ws = Workspace(root=root, read_only=False, kill_switch=False)
+    before = config.read_text(encoding="utf-8")
+    with pytest.raises(BridgeError) as excinfo:
+        ws.write_file("bridge-config.json", "overwrite\n", approve=True)
+    assert excinfo.value.code == "PATH_DENIED"
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_project_config_rejects_unsafe_task_and_cwd(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bad_command = _write_config(
+        root, "app", {"bad": {"argv": [sys.executable, "-c", "pass"], "command": "rm -rf /"}}
+    )
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", str(bad_command))
+    with pytest.raises(BridgeError) as excinfo:
+        Workspace(root=root, read_only=False, kill_switch=False)
+    assert excinfo.value.code == "PROJECT_CONFIG_INVALID"
+
+    bad_cwd = _write_config(
+        root, "app", {"bad": {"argv": [sys.executable, "-c", "pass"], "cwd": ".."}}
+    )
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", str(bad_cwd))
+    with pytest.raises(BridgeError) as excinfo:
+        Workspace(root=root, read_only=False, kill_switch=False)
+    assert excinfo.value.code == "PROJECT_CONFIG_INVALID"

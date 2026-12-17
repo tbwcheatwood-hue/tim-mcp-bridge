@@ -4,6 +4,10 @@
 #   scripts/run_bridge.sh --selftest # print the tool surface and policy, no MCP
 #   scripts/run_bridge.sh --doctor   # no-write launcher/Python/SDK/state check
 #
+# Optional project-scoped setup (operator-owned):
+#   BRIDGE_PROJECT_CONFIG=/path/to/project.json BRIDGE_READ_ONLY=false \
+#     scripts/run_bridge.sh
+#
 # Keep stdout clean: it carries JSON-RPC frames. Diagnostics go to stderr.
 set -euo pipefail
 

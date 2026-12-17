@@ -93,16 +93,84 @@ build workflow, adapters and permissions.
 | --- | --- | --- |
 | `BRIDGE_READ_ONLY` | `true` | blocks every write/execute tool |
 | `BRIDGE_KILL_SWITCH` | `false` | refuses every tool except `bridge_health` |
-| `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | comma-separated top-level projects writes may touch |
+| `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | comma-separated top-level projects writes may touch; ignored when `BRIDGE_PROJECT_CONFIG` is set |
 | `BRIDGE_ALLOWED_OPERATIONS` | empty | comma-separated named build operations allowed in coding mode |
 | `BRIDGE_MCP_IMPORTS_CONFIG` | unset | operator-approved imported MCP server/tool config |
 | `BRIDGE_ADAPTERS_FILE` | unset | optional declarative language/build adapter recipes |
-| `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see |
+| `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see; in project-config mode it must contain `project_root` |
+| `BRIDGE_PROJECT_CONFIG` | unset | operator JSON selecting one project root and approved named tasks |
 | `BRIDGE_IDE_URL` | `http://127.0.0.1:8787` | IDE backend probed by `ide_status` |
 
 Every allow and deny is appended to `data/bridge_audit.jsonl`; task results are
 kept in `data/bridge_runs.jsonl`. `.env`, `.git`, `.venv`, `node_modules` and key
 material are never readable, and `service_status` only probes loopback.
+
+## Project-scoped chess workflow
+
+Set `BRIDGE_PROJECT_CONFIG` to an operator-owned JSON file to scope the bridge to
+one project root with a fixed list of approved tasks. The client still spawns
+`/home/livingroom/JAWBS/scripts/run_bridge.sh` or the installed per-user
+launcher. The launcher keeps ownership of `PYTHONPATH` and the bridge policy
+defaults. The operator supplies the chess root, the approved tasks and the write
+switch.
+
+Example config at `/path/to/chess-parent/bridge-config.json`:
+
+```json
+{
+  "project_root": "chess",
+  "tasks": {
+    "build": {
+      "argv": ["/home/livingroom/tim-mcp-bridge/github-main/tim-mcp-bridge/.venv/bin/python", "-m", "compileall", "-q", "src"],
+      "cwd": ".",
+      "timeout_seconds": 60
+    },
+    "typecheck": {
+      "argv": ["/home/livingroom/tim-mcp-bridge/github-main/tim-mcp-bridge/.venv/bin/python", "-m", "compileall", "-q", "src", "tests"],
+      "cwd": ".",
+      "timeout_seconds": 60
+    },
+    "test": {
+      "argv": ["/home/livingroom/tim-mcp-bridge/github-main/tim-mcp-bridge/.venv/bin/python", "-m", "pytest", "-q"],
+      "cwd": ".",
+      "timeout_seconds": 120
+    }
+  }
+}
+```
+
+`project_root` is absolute, or relative to the config file. It must resolve
+inside `BRIDGE_WORKSPACE` and becomes the only tree the bridge can touch. The
+config file itself is protected from writes. `BRIDGE_WRITE_ALLOW` is not used in
+this mode: the selected project root is the write scope. Keep the config file
+outside the project root when possible, and use `BRIDGE_DATA_DIR` to put audit
+and run records outside the project.
+
+```bash
+BRIDGE_WORKSPACE=/path/to/chess-parent \
+BRIDGE_PROJECT_CONFIG=/path/to/chess-parent/bridge-config.json \
+BRIDGE_READ_ONLY=false \
+BRIDGE_DATA_DIR=/path/to/chess-parent/data \
+/home/livingroom/JAWBS/scripts/run_bridge.sh
+```
+
+The task contract is fixed by the operator config: each task has an `argv`
+list, a `cwd` inside `project_root`, and a finite timeout. Command strings, shell
+fragments, executable overrides and environment maps are rejected. Results
+include the task name, exit status, captured stdout/stderr, `timed_out` and
+`truncated` fields, and a failed task returns `ok: false` while keeping the
+nonzero exit status and output. Approving a task approves running the current
+project code that the task executes. Use absolute trusted executables in
+`argv`; package installation must be a separate approved task.
+
+First calls from the local MCP client:
+
+1. Read-only: `bridge_health` and `ide_list_tasks` with `{"project": "."}`.
+2. Write-enabled: `ide_write_file` with `{"path": "src/chess_engine.py", "content": "...", "approve": true}`.
+3. Approved task: `ide_run_task` with `{"project": ".", "task": "test", "approve": true, "timeout_seconds": 120}`.
+
+This project config does not declare a preview server; the chess fixture is
+exercised offline by its build and test tasks.
 
 Builds, tasks, LSP servers, imported MCP servers and detached dev servers run
 under bubblewrap where available. Imported servers and LSP servers have no

@@ -78,3 +78,11 @@ def test_unknown_tool_is_refused_before_spawn():
     with pytest.raises(ValidationError) as excinfo:
         asyncio.run(bridge.call("shell_exec", {"cmd": "id"}, read_only=True, kill_switch=False))
     assert excinfo.value.code == "TOOL_NOT_ALLOWED"
+
+
+def test_child_env_forwards_project_config(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("BRIDGE_PROJECT_CONFIG", "/tmp/chess-project.json")
+    monkeypatch.setenv("BRIDGE_WORKSPACE", "/tmp/chess-parent")
+    env = _bridge()._child_env(read_only=False, kill_switch=False)
+    assert env["BRIDGE_PROJECT_CONFIG"] == "/tmp/chess-project.json"
+    assert env["BRIDGE_WORKSPACE"] == "/tmp/chess-parent"

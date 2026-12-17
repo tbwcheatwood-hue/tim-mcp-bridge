@@ -126,6 +126,15 @@ class MCPBridge:
         env["BRIDGE_KILL_SWITCH"] = "true" if kill_switch else "false"
         env["BRIDGE_MEMORY_DB"] = str(self.cwd / "data" / "memory.db")
         env["BRIDGE_AUDIT_LOG"] = str(self.cwd / "data" / "audit.jsonl")
+        for key in (
+            "BRIDGE_PROJECT_CONFIG",
+            "BRIDGE_WORKSPACE",
+            "BRIDGE_WRITE_ALLOW",
+            "BRIDGE_DATA_DIR",
+        ):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
         return env
 
     async def call(
