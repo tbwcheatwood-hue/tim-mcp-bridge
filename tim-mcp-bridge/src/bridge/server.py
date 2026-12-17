@@ -251,6 +251,10 @@ def build_server(workspace: Workspace | None = None) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
+    if args and args[0] == "--doctor":
+        from .doctor import run_doctor
+
+        return run_doctor(args[1:])
     if args and args[0] in {"--version", "-V"}:
         print(json.dumps({"bridge": BRIDGE_NAME, "version": VERSION}))
         return 0
