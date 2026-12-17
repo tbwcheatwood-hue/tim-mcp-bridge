@@ -111,9 +111,11 @@ def build_server(workspace: Workspace | None = None) -> Any:
         if ws.kill_switch:
             return _error("bridge_health", BridgeError("kill switch engaged", "KILL_SWITCH"))
         ide = ws.ide_status()
+        health = ws.health()
         return _ok(
             {
-                "status": "ok",
+                "status": "degraded" if health["degraded"] else "ok",
+                "health": health,
                 "bridge": BRIDGE_NAME,
                 "version": VERSION,
                 "transport": "stdio",
@@ -134,6 +136,7 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 "version": VERSION,
                 "transport": "stdio",
                 "protocol": "mcp",
+                "health": ws.health(),
                 "read_only_mode": ws.read_only,
                 "kill_switch": ws.kill_switch,
                 "write_allow": list(ws.write_allow),

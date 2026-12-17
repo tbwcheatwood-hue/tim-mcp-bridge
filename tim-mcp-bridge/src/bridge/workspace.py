@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,6 +68,9 @@ MAX_TREE_ENTRIES = 300
 MAX_TREE_DEPTH = 4
 MAX_TASK_SECONDS = 300
 MAX_OUTPUT_CHARS = 20_000
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MIN_LOG_BYTES = 256
+MAX_LOG_BYTES_LIMIT = 64 * 1024 * 1024
 
 CHILD_ENV_KEYS = (
     "PATH",
@@ -101,6 +105,106 @@ def _truthy(value: str | None, default: bool) -> bool:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
+
+def _log_max_bytes() -> int:
+    """Read the configured new-log size limit, clamped to a sane range."""
+    raw = os.environ.get("BRIDGE_LOG_MAX_BYTES")
+    try:
+        value = int(str(raw).strip()) if raw and raw.strip() else MAX_LOG_BYTES
+    except (TypeError, ValueError):
+        value = MAX_LOG_BYTES
+    return max(MIN_LOG_BYTES, min(value, MAX_LOG_BYTES_LIMIT))
+
+
+def _safe_error_summary(exc: BaseException) -> str:
+    """Return a concise error name/errno without paths, content or secrets."""
+    errno = getattr(exc, "errno", None)
+    name = exc.__class__.__name__
+    return f"{name}: errno={errno}" if errno is not None else name
+
+
+class _BoundedCapture:
+    """Retain only a bounded UTF-8 tail of one stream while counting all bytes."""
+
+    def __init__(self, max_chars: int = MAX_OUTPUT_CHARS) -> None:
+        self.max_chars = max_chars
+        # UTF-8 can take up to four bytes per character; keep a small margin.
+        self.max_bytes = max_chars * 4 + 64
+        self._buffer = bytearray()
+        self.total_bytes = 0
+        self._lock = threading.Lock()
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            self.total_bytes += len(chunk)
+            self._buffer.extend(chunk)
+            overflow = len(self._buffer) - self.max_bytes
+            if overflow > 0:
+                del self._buffer[:overflow]
+
+    def result(self) -> tuple[str, bool, int]:
+        with self._lock:
+            raw = bytes(self._buffer)
+            total = self.total_bytes
+        text = raw.decode("utf-8", "replace")
+        truncated = total > len(raw) or len(text) > self.max_chars
+        if len(text) > self.max_chars:
+            text = text[-self.max_chars :]
+        return text, truncated, total
+
+
+def _pump_stream(stream: Any, capture: _BoundedCapture) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            capture.feed(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+    """Terminate a child process group, escalating to SIGKILL, then reap it."""
+    pgid: int | None = None
+    try:
+        pgid = os.getpgid(process.pid)
+    except (OSError, ProcessLookupError):
+        pgid = None
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=1.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGKILL)
+        else:
+            process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
 def is_protected(rel: tuple[str, ...]) -> bool:
     """True for secret files, VCS/build directories and key material."""
@@ -161,6 +265,10 @@ class Workspace:
         self.servers_path = self.data / "bridge_servers.json"
         self.started_at = time.time()
         self.max_task_seconds = MAX_TASK_SECONDS
+        self._audit_write_failures = 0
+        self._run_log_write_failures = 0
+        self._last_audit_error: str | None = None
+        self._last_run_log_error: str | None = None
 
     # -- identity / policy ---------------------------------------------------
     def policy(self) -> dict[str, Any]:
@@ -172,6 +280,46 @@ class Workspace:
             "ide_url": self.ide_url,
         }
 
+    def health(self) -> dict[str, Any]:
+        """Expose concise degraded health when audit or run-log writes fail."""
+        degraded = bool(self._audit_write_failures or self._run_log_write_failures)
+        return {
+            "status": "degraded" if degraded else "ok",
+            "degraded": degraded,
+            "audit_write_failures": self._audit_write_failures,
+            "run_log_write_failures": self._run_log_write_failures,
+            "last_error": self._last_audit_error or self._last_run_log_error,
+        }
+
+    def _rotate_log_if_needed(self, path: Path, incoming_bytes: int) -> None:
+        """Rotate an existing regular log file to a preserved backup before append."""
+        if not path.exists() or not path.is_file():
+            return
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size == 0 or size + incoming_bytes <= _log_max_bytes():
+            return
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = path.with_name(f"{path.name}.{stamp}")
+        counter = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.{stamp}.{counter}")
+            counter += 1
+        os.replace(path, backup)
+
+    def _write_log_record(self, path: Path, record: dict[str, Any]) -> tuple[bool, str | None]:
+        line = json.dumps(record, sort_keys=True) + "\n"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._rotate_log_if_needed(path, len(line.encode("utf-8")))
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            return True, None
+        except OSError as exc:
+            return False, _safe_error_summary(exc)
+
     def _audit(self, tool: str, verdict: str, details: dict[str, Any] | None = None) -> None:
         record = {
             "at": utc_now(),
@@ -180,11 +328,10 @@ class Workspace:
             "details": details or {},
             "pid": os.getpid(),
         }
-        try:
-            with self.audit_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-        except OSError:
-            pass
+        ok, error = self._write_log_record(self.audit_path, record)
+        if not ok:
+            self._audit_write_failures += 1
+            self._last_audit_error = error
 
     def _require_live(self, tool: str, *, write: bool) -> None:
         if self.kill_switch:
@@ -537,10 +684,7 @@ class Workspace:
                 continue
             if record.get("kind") == "server":
                 log_path = self.data / "servers" / f"{wanted}.log"
-                tail = ""
-                if log_path.is_file():
-                    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
-                        tail = handle.read()[-MAX_OUTPUT_CHARS:]
+                tail = _read_tail(log_path, MAX_OUTPUT_CHARS)
                 record = dict(record)
                 record["log"] = tail
             return record
@@ -762,29 +906,70 @@ class Workspace:
         run_id = f"run-{int(time.time())}-{os.urandom(3).hex()}"
         started = time.perf_counter()
         status = "completed"
+        timed_out = False
         exit_code: int | None = None
-        stdout = ""
-        stderr = ""
+        out_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
+        err_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
+        process: subprocess.Popen[bytes] | None = None
+        threads: list[threading.Thread] = []
         try:
-            completed = subprocess.run(  # noqa: S603 - argv comes from task discovery
+            process = subprocess.Popen(  # noqa: S603 - argv comes from task discovery
                 argv,
                 cwd=str(cwd),
                 env=self._child_env(),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
                 start_new_session=True,
-                check=False,
             )
-            exit_code = completed.returncode
-            stdout, stderr = completed.stdout or "", completed.stderr or ""
-        except subprocess.TimeoutExpired as exc:
-            status = "timed_out"
-            stdout = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            for stream, capture, name in (
+                (process.stdout, out_capture, "stdout"),
+                (process.stderr, err_capture, "stderr"),
+            ):
+                thread = threading.Thread(
+                    target=_pump_stream,
+                    args=(stream, capture),
+                    name=f"bridge-{kind}-{name}-{run_id}",
+                    daemon=True,
+                )
+                thread.start()
+                threads.append(thread)
+            try:
+                exit_code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                status = "timed_out"
+                exit_code = None
+                _terminate_process_group(process)
         except FileNotFoundError as exc:
             status = "command_missing"
-            stderr = str(exc)
+            err_capture.feed(str(exc).encode("utf-8", "replace"))
+        finally:
+            for thread in threads:
+                thread.join(timeout=2.0)
+            if process is not None:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+        stdout, stdout_truncated, stdout_bytes = out_capture.result()
+        stderr, stderr_truncated, stderr_bytes = err_capture.result()
+        if status == "command_missing":
+            stderr = stderr[-MAX_OUTPUT_CHARS:]
+        truncated = bool(stdout_truncated or stderr_truncated)
+        nonzero_exit = bool(exit_code not in (0, None))
+        outcome = (
+            "timed_out"
+            if timed_out
+            else "command_missing"
+            if status == "command_missing"
+            else "nonzero_exit"
+            if nonzero_exit
+            else "ok"
+        )
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
         record = {
             "run_id": run_id,
@@ -793,19 +978,32 @@ class Workspace:
             "command": argv,
             "cwd": self.relative(cwd),
             "status": status,
+            "outcome": outcome,
             "exit_code": exit_code,
+            "nonzero_exit": nonzero_exit,
+            "timed_out": timed_out,
+            "truncated": truncated,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
             "duration_ms": duration_ms,
-            "stdout": stdout[-MAX_OUTPUT_CHARS:],
-            "stderr": stderr[-MAX_OUTPUT_CHARS:],
-            "stdout_bytes": len(stdout),
-            "stderr_bytes": len(stderr),
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes,
             "finished_at": utc_now(),
         }
         self._append(self.runs_path, record)
         self._audit(
             tool,
             "ALLOW",
-            {"run_id": run_id, "status": status, "exit_code": exit_code, "label": label},
+            {
+                "run_id": run_id,
+                "status": status,
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "truncated": truncated,
+                "label": label,
+            },
         )
         return record
 
@@ -853,11 +1051,10 @@ class Workspace:
             return []
 
     def _append(self, path: Path, record: dict[str, Any]) -> None:
-        try:
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-        except OSError:
-            pass
+        ok, error = self._write_log_record(path, record)
+        if not ok:
+            self._run_log_write_failures += 1
+            self._last_run_log_error = error
 
     def _read_servers(self) -> list[dict[str, Any]]:
         if not self.servers_path.is_file():
@@ -873,6 +1070,23 @@ class Workspace:
             self.servers_path.write_text(json.dumps(servers, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         except OSError:
             pass
+
+
+def _read_tail(path: Path, max_chars: int) -> str:
+    """Read at most the final max_chars characters of a file without loading it all."""
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            max_bytes = max_chars * 4 + 64
+            handle.seek(max(0, size - max_bytes))
+            raw = handle.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", "replace")
+    return text[-max_chars:] if len(text) > max_chars else text
 
 
 def _names(directory: Path) -> set[str]:
