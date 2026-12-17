@@ -59,6 +59,8 @@ def test_doctor_reports_ok_without_creating_state_from_another_cwd(tmp_path: Pat
     elsewhere = tmp_path / "some other cwd"
     elsewhere.mkdir()
     state_dir = tmp_path / "state dir not yet" / "nested"
+    existing_audit = REPO_ROOT / "data" / "bridge_audit.jsonl"
+    existing_audit_before = existing_audit.read_bytes() if existing_audit.is_file() else None
 
     result = _run(
         LAUNCHER,
@@ -92,7 +94,11 @@ def test_doctor_reports_ok_without_creating_state_from_another_cwd(tmp_path: Pat
     assert not (workspace / "data").exists()
     assert not (workspace / "data" / "bridge_audit.jsonl").exists()
     assert not (workspace / "data" / "memory.db").exists()
-    assert not (REPO_ROOT / "data" / "bridge_audit.jsonl").exists()
+    # If the checkout already had a local audit ledger, doctor must not touch it.
+    if existing_audit_before is None:
+        assert not existing_audit.exists()
+    else:
+        assert existing_audit.read_bytes() == existing_audit_before
 
 
 def test_doctor_works_from_path_with_spaces_and_symlink(tmp_path: Path) -> None:
