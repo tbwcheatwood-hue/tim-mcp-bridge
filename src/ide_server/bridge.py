@@ -22,30 +22,10 @@ from .config import Settings
 from .errors import IdeError, PolicyError, ValidationError
 from .security import redact_text
 
-READ_ONLY_TOOLS = frozenset(
-    {
-        "bridge_health",
-        "bridge_capabilities",
-        "system_status",
-        "ide_status",
-        "ide_list_projects",
-        "ide_list_files",
-        "ide_read_file",
-        "ide_list_tasks",
-        "ide_git_status",
-        "ide_git_diff",
-        "ide_read_output",
-        "service_status",
-        "lm_studio_models",
-    }
-    | set(READ_ONLY_MODULAR_TOOLS)
-)
+READ_ONLY_TOOLS = frozenset(READ_ONLY_MODULAR_TOOLS)
 # Write/execute tools are reachable here too, but the bridge itself enforces
 # read-only mode and an explicit approve=true argument before touching anything.
-WRITE_TOOLS = frozenset(
-    {"ide_write_file", "ide_run_task", "ide_start_server", "ide_stop_server"}
-    | set(WRITE_MODULAR_TOOLS)
-)
+WRITE_TOOLS = frozenset(WRITE_MODULAR_TOOLS)
 ALLOWED_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 CHILD_ENV_KEYS = (
     "PATH",
@@ -163,7 +143,6 @@ class MCPBridge:
                 tool=tool,
                 read_only=read_only,
                 kill_switch=kill_switch,
-                arguments=arguments,
             )
         except PolicyError as exc:
             if exc.code == "READ_ONLY" and tool in WRITE_TOOLS:

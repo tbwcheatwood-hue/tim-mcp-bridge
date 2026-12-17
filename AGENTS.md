@@ -46,7 +46,8 @@ The IDE backend is the user service `tim-mcp-ide.service` on `127.0.0.1:8787`.
   `mcp-integration-test` unless the user explicitly widens it.
 - Every bridge tool needs a docstring, `Workspace` policy checks, an audit entry
   and a test in `tim-mcp-bridge/tests/`.
-- Keep the shared tool manifest (`tim-mcp-bridge/src/bridge/tools/manifest.json`)
-  and `src/ide_server/tool_manifest.json` in sync when tool tiers change.
+- Update the shared tool manifest at
+  `tim-mcp-bridge/src/bridge/tools/manifest.json` when tool tiers change. The
+  IDE backend reads this file directly.
 - Do not move or edit project folders under `/home/livingroom/JAWBS` as part of
   bridge maintenance.

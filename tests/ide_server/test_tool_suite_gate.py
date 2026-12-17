@@ -1,4 +1,4 @@
-"""IDE-side write gate, audit trail and security tests for modular MCP tools."""
+"""IDE-side write gate, audit trail and security tests for bridge MCP tools."""
 
 from __future__ import annotations
 
@@ -22,22 +22,24 @@ from ide_server.security import is_allowed_local_ip, ssrf_host_allowed
 
 
 def test_tool_tiers_come_from_the_shared_bridge_manifest():
-    manifest_path = REPO_ROOT / "src" / "ide_server" / "tool_manifest.json"
+    manifest_path = REPO_ROOT / "tim-mcp-bridge/src/bridge/tools/manifest.json"
     assert TOOL_MANIFEST_PATH == manifest_path
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert len(entries) == 33
     assert TOOL_TIERS == {entry["name"]: entry["tier"] for entry in entries}
 
 
-def test_every_modular_tool_is_in_the_ide_allowlist_and_tiered():
+def test_every_bridge_tool_is_in_the_ide_allowlist_and_tiered():
     assert TOOL_TIERS
     assert WRITE_MODULAR_TOOLS == {name for name, tier in TOOL_TIERS.items() if tier in {"write", "exec"}}
     assert READ_ONLY_MODULAR_TOOLS == {name for name, tier in TOOL_TIERS.items() if tier == "read"}
+    assert ALLOWED_TOOLS == set(TOOL_TIERS)
+    assert READ_ONLY_TOOLS == READ_ONLY_MODULAR_TOOLS
+    assert WRITE_TOOLS == WRITE_MODULAR_TOOLS
     for name in READ_ONLY_MODULAR_TOOLS:
-        assert name in READ_ONLY_TOOLS
         assert name in ALLOWED_TOOLS
         assert name not in WRITE_TOOLS
     for name in WRITE_MODULAR_TOOLS:
-        assert name in WRITE_TOOLS
         assert name in ALLOWED_TOOLS
         assert name not in READ_ONLY_TOOLS
 
@@ -52,35 +54,19 @@ def test_authorize_tool_call_blocks_write_and_exec_in_read_only():
     for name in READ_ONLY_MODULAR_TOOLS:
         assert authorize_tool_call(tool=name, read_only=True, kill_switch=False) == "read"
     with pytest.raises(PolicyError) as killed:
-        authorize_tool_call(tool="git_status", read_only=False, kill_switch=True)
+        authorize_tool_call(tool="bridge_health", read_only=False, kill_switch=True)
     assert killed.value.code == "KILL_SWITCH"
 
 
 def test_ide_mcp_call_blocks_write_tool_when_read_only(client):
     response = client.post(
         "/api/mcp/call",
-        json={"tool": "git_status", "arguments": {}},
+        json={"tool": "bridge_health", "arguments": {}},
     )
-    # git_status is read-tier, so it passes the gate and tries the real bridge.
+    # bridge_health is read-tier, so it passes the gate and tries the real bridge.
     assert response.status_code != 423
 
-    for tool_name in (
-        "patch_file",
-        "run_allowlisted_cmd",
-        "git_stage_and_commit",
-        "memory_upsert",
-        "apply_unified_diff",
-        "start_background_process",
-        "scratchpad_upsert",
-        "run_tests",
-        "git_stash_or_restore",
-        "browser_screenshot",
-        "browser_console_and_network_audit",
-        "mcp_search_and_call",
-        "doc_index_build",
-        "service_restart_allowlisted",
-        "remote_workspace_sync",
-    ):
+    for tool_name in sorted(WRITE_MODULAR_TOOLS):
         blocked = client.post("/api/mcp/call", json={"tool": tool_name, "arguments": {}})
         assert blocked.status_code == 423, blocked.text
         body = blocked.json()
@@ -88,21 +74,21 @@ def test_ide_mcp_call_blocks_write_tool_when_read_only(client):
 
     events = client.get("/api/audit", params={"verdict": "DENY"}).json()["events"]
     actions = {event["action"]: event for event in events}
-    assert "mcp.patch_file" in actions
-    details = json.loads(actions["mcp.patch_file"]["details"])
+    assert "mcp.ide_write_file" in actions
+    details = json.loads(actions["mcp.ide_write_file"]["details"])
     assert details["code"] == "READ_ONLY"
     assert details["tier"] == "write"
-    assert json.loads(actions["mcp.run_allowlisted_cmd"]["details"])["tier"] == "exec"
+    assert json.loads(actions["mcp.ide_run_task"]["details"])["tier"] == "exec"
 
 
 def test_ide_mcp_call_blocks_exec_tool_with_kill_switch(client):
     unlock(client)
     client.post("/api/state", json={"kill_switch": True})
-    response = client.post("/api/mcp/call", json={"tool": "delegate_to_worker", "arguments": {}})
+    response = client.post("/api/mcp/call", json={"tool": "build_run", "arguments": {}})
     assert response.status_code == 423
     assert response.json()["error"]["code"] == "KILL_SWITCH"
     events = client.get("/api/audit", params={"verdict": "DENY"}).json()["events"]
-    assert any(event["action"] == "mcp.delegate_to_worker" for event in events)
+    assert any(event["action"] == "mcp.build_run" for event in events)
 
 
 def test_ide_mcp_call_unknown_tool_is_denied_and_audited(client):
@@ -126,7 +112,7 @@ def test_mcp_bridge_call_refuses_write_before_spawning(settings, monkeypatch):
 
     with pytest.raises(PolicyError) as excinfo:
         asyncio.run(
-            bridge.call("patch_file", {}, read_only=True, kill_switch=False)
+            bridge.call("ide_write_file", {}, read_only=True, kill_switch=False)
         )
     assert excinfo.value.code == "READ_ONLY"
     assert called["spawned"] is False
@@ -136,7 +122,7 @@ def test_audit_record_tool_call_redacts_and_includes_tier(tmp_path):
     db = Database(tmp_path / "audit.db")
     audit = AuditLog(db)
     audit.record_tool_call(
-        tool="delegate_to_worker",
+        tool="build_run",
         tier="exec",
         verdict="DENY",
         details={
@@ -163,7 +149,7 @@ def test_audit_record_tool_call_redacts_and_includes_tier(tmp_path):
         },
     )
     events = audit.recent(limit=5)
-    assert events[0]["action"] == "mcp.delegate_to_worker"
+    assert events[0]["action"] == "mcp.build_run"
     assert events[0]["verdict"] == "DENY"
     assert '"tier":"exec"' in events[0]["details"].replace(" ", "")
     for leaked in (
@@ -187,110 +173,6 @@ def test_audit_record_tool_call_redacts_and_includes_tier(tmp_path):
         "secret source snippet",
     ):
         assert leaked not in events[0]["details"]
-
-
-def test_authorize_indirect_dispatchers_checks_nested_target_tier():
-    with pytest.raises(PolicyError) as blocked:
-        authorize_tool_call(
-            tool="call_discovered_tool",
-            read_only=True,
-            kill_switch=False,
-            arguments={"tool_name": "patch_file", "arguments": {}},
-        )
-    assert blocked.value.code == "READ_ONLY"
-    with pytest.raises(PolicyError) as queued:
-        authorize_tool_call(
-            tool="task_submit",
-            read_only=True,
-            kill_switch=False,
-            arguments={"tool_name": "run_allowlisted_cmd"},
-        )
-    assert queued.value.code == "READ_ONLY"
-    assert (
-        authorize_tool_call(
-            tool="call_discovered_tool",
-            read_only=True,
-            kill_switch=False,
-            arguments={"tool_name": "json_repair"},
-        )
-        == "read"
-    )
-
-
-def test_ide_indirect_dispatch_blocks_nested_write_and_audits(client):
-    for tool, target in (
-        ("call_discovered_tool", "create_or_overwrite_file"),
-        ("task_submit", "run_allowlisted_cmd"),
-        ("call_discovered_tool", "graph_add_entity"),
-    ):
-        response = client.post(
-            "/api/mcp/call",
-            json={"tool": tool, "arguments": {"tool_name": target, "arguments": {}}},
-        )
-        assert response.status_code == 423, response.text
-        assert response.json()["error"]["code"] == "READ_ONLY"
-
-    events = client.get("/api/audit", params={"verdict": "DENY"}).json()["events"]
-    by_action = {event["action"]: event for event in events}
-    assert "mcp.call_discovered_tool" in by_action
-    details = json.loads(by_action["mcp.call_discovered_tool"]["details"])
-    assert details["via"] == "call_discovered_tool"
-    assert details["target_tier"] == "write"
-    assert "mcp.create_or_overwrite_file" in by_action
-    nested = json.loads(by_action["mcp.create_or_overwrite_file"]["details"])
-    assert nested["tool"] == "create_or_overwrite_file"
-    assert nested["tier"] == "write"
-    assert nested["via"] == "call_discovered_tool"
-    assert nested["code"] == "READ_ONLY"
-    assert "mcp.run_allowlisted_cmd" in by_action
-    assert json.loads(by_action["mcp.run_allowlisted_cmd"]["details"])["via"] == "task_submit"
-    assert "mcp.graph_add_entity" in by_action
-
-
-def test_ide_indirect_read_target_passes_gate(client):
-    response = client.post(
-        "/api/mcp/call",
-        json={"tool": "call_discovered_tool", "arguments": {"tool_name": "json_repair"}},
-    )
-    assert response.status_code != 423
-    events = client.get("/api/audit").json()["events"]
-    assert any(event["action"].startswith("mcp.call_discovered_tool") for event in events)
-
-
-def test_ide_indirect_dispatch_blocked_by_kill_switch(client):
-    unlock(client)
-    client.post("/api/state", json={"kill_switch": True})
-    for tool in ("call_discovered_tool", "task_submit"):
-        response = client.post(
-            "/api/mcp/call",
-            json={"tool": tool, "arguments": {"tool_name": "json_repair"}},
-        )
-        assert response.status_code == 423
-        assert response.json()["error"]["code"] == "KILL_SWITCH"
-
-
-def test_mcp_bridge_refuses_indirect_write_before_spawning(settings, monkeypatch):
-    bridge = MCPBridge(settings)
-    called = {"spawned": False}
-
-    def fail_spawn(*args, **kwargs):
-        called["spawned"] = True
-        raise AssertionError("bridge should not spawn for a blocked indirect write")
-
-    monkeypatch.setattr("ide_server.bridge.stdio_client", fail_spawn)
-    import asyncio
-
-    with pytest.raises(PolicyError) as excinfo:
-        asyncio.run(
-            bridge.call(
-                "call_discovered_tool",
-                {"tool_name": "patch_file", "arguments": {}},
-                read_only=True,
-                kill_switch=False,
-            )
-        )
-    assert excinfo.value.code == "READ_ONLY"
-    assert called["spawned"] is False
 
 
 def test_security_ssrf_range_helper():

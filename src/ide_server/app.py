@@ -26,10 +26,9 @@ from .actions import (
     WRITE_TIERS,
     ActionGate,
     authorize_tool_call,
-    indirect_target_tool,
 )
 from .audit import ALLOWED_VERDICTS, AuditLog, utc_now_iso
-from .bridge import ALLOWED_TOOLS, WRITE_TOOLS, MCPBridge
+from .bridge import ALLOWED_TOOLS, MCPBridge
 from .chat import ChatProxy
 from .config import LOOPBACK_HOSTS, Settings, load_settings
 from .db import Database
@@ -514,33 +513,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "TOOL_NOT_ALLOWED",
             )
         snap = runtime.snapshot()
-        tier = TOOL_TIERS.get(payload.tool, "write" if payload.tool in WRITE_TOOLS else "read")
-        target_tool = indirect_target_tool(payload.tool, payload.arguments)
-        target_tier = TOOL_TIERS.get(target_tool) if target_tool else None
+        tier = TOOL_TIERS[payload.tool]
         try:
             authorize_tool_call(
                 tool=payload.tool,
                 read_only=snap["read_only"],
                 kill_switch=snap["kill_switch"],
-                arguments=payload.arguments,
             )
         except PolicyError as exc:
-            details = {"code": exc.code, "arguments": payload.arguments}
-            if target_tool:
-                details.update({"via": payload.tool, "target_tool": target_tool, "target_tier": target_tier})
             audit.record_tool_call(
                 tool=payload.tool,
                 tier=tier,
                 verdict="DENY",
-                details=details,
+                details={"code": exc.code, "arguments": payload.arguments},
             )
-            if target_tool and target_tier in WRITE_TIERS:
-                audit.record_tool_call(
-                    tool=target_tool,
-                    tier=target_tier,
-                    verdict="DENY",
-                    details={"code": exc.code, "via": payload.tool, "arguments": payload.arguments},
-                )
             raise
         try:
             result = await bridge.call(
@@ -552,52 +538,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except IdeError as exc:
             record_failure(f"mcp.{payload.tool}", exc)
             verdict = "DENY" if exc.status < 500 else "ERROR"
-            details = {"code": exc.code, "arguments": payload.arguments}
-            if target_tool:
-                details.update({"via": payload.tool, "target_tool": target_tool, "target_tier": target_tier})
             audit.record_tool_call(
                 tool=payload.tool,
                 tier=tier,
                 verdict=verdict,
-                details=details,
+                details={"code": exc.code, "arguments": payload.arguments},
             )
-            if target_tool and target_tier in WRITE_TIERS:
-                audit.record_tool_call(
-                    tool=target_tool,
-                    tier=target_tier,
-                    verdict=verdict,
-                    details={"code": exc.code, "via": payload.tool, "arguments": payload.arguments},
-                )
             raise
         runtime.observe(result["latency_ms"], result["observed_at"])
-        details = {
-            "latency_ms": result["latency_ms"],
-            "arguments": payload.arguments,
-            "tool_error": result["tool_error"],
-            "write_tier": tier in WRITE_TIERS,
-        }
-        if target_tool:
-            details.update({"via": payload.tool, "target_tool": target_tool, "target_tier": target_tier})
         audit.record_tool_call(
             tool=payload.tool,
             tier=tier,
             verdict="ALLOW",
-            details=details,
+            details={
+                "latency_ms": result["latency_ms"],
+                "arguments": payload.arguments,
+                "tool_error": result["tool_error"],
+                "write_tier": tier in WRITE_TIERS,
+            },
         )
-        if target_tool and target_tier in WRITE_TIERS:
-            nested = result.get("result") if isinstance(result, dict) else None
-            nested_ok = nested.get("ok") if isinstance(nested, dict) else None
-            audit.record_tool_call(
-                tool=target_tool,
-                tier=target_tier,
-                verdict="ALLOW" if nested_ok is not False else "DENY",
-                details={
-                    "via": payload.tool,
-                    "arguments": payload.arguments,
-                    "target_ok": nested_ok,
-                    "latency_ms": result["latency_ms"],
-                },
-            )
         return result
 
     # -- memory -------------------------------------------------------------

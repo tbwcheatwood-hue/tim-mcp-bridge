@@ -1,0 +1,134 @@
+[
+  {
+    "name": "bridge_health",
+    "tier": "read"
+  },
+  {
+    "name": "bridge_capabilities",
+    "tier": "read"
+  },
+  {
+    "name": "system_status",
+    "tier": "read"
+  },
+  {
+    "name": "ide_status",
+    "tier": "read"
+  },
+  {
+    "name": "ide_list_projects",
+    "tier": "read"
+  },
+  {
+    "name": "ide_list_files",
+    "tier": "read"
+  },
+  {
+    "name": "ide_read_file",
+    "tier": "read"
+  },
+  {
+    "name": "ide_list_tasks",
+    "tier": "read"
+  },
+  {
+    "name": "ide_git_status",
+    "tier": "read"
+  },
+  {
+    "name": "ide_git_diff",
+    "tier": "read"
+  },
+  {
+    "name": "ide_read_output",
+    "tier": "read"
+  },
+  {
+    "name": "service_status",
+    "tier": "read"
+  },
+  {
+    "name": "lm_studio_models",
+    "tier": "read"
+  },
+  {
+    "name": "ide_search_text",
+    "tier": "read"
+  },
+  {
+    "name": "ide_symbols",
+    "tier": "read"
+  },
+  {
+    "name": "ide_diagnostics",
+    "tier": "read"
+  },
+  {
+    "name": "ide_patch_preview",
+    "tier": "read"
+  },
+  {
+    "name": "bridge_registry_list",
+    "tier": "read"
+  },
+  {
+    "name": "bridge_registry_inspect",
+    "tier": "read"
+  },
+  {
+    "name": "bridge_import_discover",
+    "tier": "read"
+  },
+  {
+    "name": "bridge_registry_refresh",
+    "tier": "read"
+  },
+  {
+    "name": "build_plan",
+    "tier": "read"
+  },
+  {
+    "name": "build_adapters",
+    "tier": "read"
+  },
+  {
+    "name": "ide_write_file",
+    "tier": "write"
+  },
+  {
+    "name": "ide_run_task",
+    "tier": "exec"
+  },
+  {
+    "name": "ide_start_server",
+    "tier": "exec"
+  },
+  {
+    "name": "ide_stop_server",
+    "tier": "exec"
+  },
+  {
+    "name": "ide_patch_apply",
+    "tier": "write"
+  },
+  {
+    "name": "ide_patch_undo",
+    "tier": "write"
+  },
+  {
+    "name": "build_run",
+    "tier": "exec"
+  },
+  {
+    "name": "build_cancel",
+    "tier": "exec"
+  },
+  {
+    "name": "build_preview_start",
+    "tier": "exec"
+  },
+  {
+    "name": "build_preview_stop",
+    "tier": "exec"
+  }
+]

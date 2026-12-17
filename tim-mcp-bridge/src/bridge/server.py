@@ -25,6 +25,7 @@ import functools
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any, Callable
 
 from . import sdk_compat
@@ -42,43 +43,14 @@ from .mcp_imports import (
 from .registry import ToolRegistry
 from .workspace import BRIDGE_NAME, VERSION, BridgeError, Workspace
 
-READ_ONLY_TOOLS = (
-    "bridge_health",
-    "bridge_capabilities",
-    "system_status",
-    "ide_status",
-    "ide_list_projects",
-    "ide_list_files",
-    "ide_read_file",
-    "ide_list_tasks",
-    "ide_git_status",
-    "ide_git_diff",
-    "ide_read_output",
-    "service_status",
-    "lm_studio_models",
-    "ide_search_text",
-    "ide_symbols",
-    "ide_diagnostics",
-    "ide_patch_preview",
-    "bridge_registry_list",
-    "bridge_registry_inspect",
-    "bridge_import_discover",
-    "bridge_registry_refresh",
-    "build_plan",
-    "build_adapters",
+_MANIFEST_PATH = Path(__file__).resolve().parent / "tools" / "manifest.json"
+_MANIFEST = json.loads(_MANIFEST_PATH.read_text(encoding="utf-8"))
+READ_ONLY_TOOLS = tuple(entry["name"] for entry in _MANIFEST if entry["tier"] == "read")
+WRITE_TOOLS = tuple(
+    entry["name"] for entry in _MANIFEST if entry["tier"] in {"write", "exec"}
 )
-WRITE_TOOLS = (
-    "ide_write_file",
-    "ide_run_task",
-    "ide_start_server",
-    "ide_stop_server",
-    "ide_patch_apply",
-    "ide_patch_undo",
-    "build_run",
-    "build_cancel",
-    "build_preview_start",
-    "build_preview_stop",
-)
+if len(set(READ_ONLY_TOOLS + WRITE_TOOLS)) != len(_MANIFEST):
+    raise RuntimeError(f"invalid tier or duplicate name in tool manifest: {_MANIFEST_PATH}")
 SUPPORTED_TOOLS = READ_ONLY_TOOLS + WRITE_TOOLS
 
 _SDK = sdk_compat.get_runtime()

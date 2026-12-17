@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .audit import AuditLog
+from .config import PROJECT_ROOT
 from .db import Database
 from .errors import PolicyError, ValidationError
 
@@ -33,7 +34,7 @@ def _default_tool_manifest_path() -> Path:
     override = os.environ.get("BRIDGE_TOOL_MANIFEST", "").strip()
     if override:
         return Path(override).expanduser()
-    return Path(__file__).with_name("tool_manifest.json")
+    return PROJECT_ROOT / "tim-mcp-bridge/src/bridge/tools/manifest.json"
 
 
 TOOL_MANIFEST_PATH = _default_tool_manifest_path()
@@ -63,11 +64,7 @@ def _load_tool_tiers(path: Path | None = None) -> dict[str, str]:
 
 
 TOOL_TIERS: dict[str, str] = _load_tool_tiers()
-TOOL_PERMISSIONS: dict[str, str] = TOOL_TIERS
 WRITE_TIERS = frozenset({"write", "exec"})
-LEGACY_WRITE_TOOLS = frozenset(
-    {"ide_write_file", "ide_run_task", "ide_start_server", "ide_stop_server"}
-)
 READ_ONLY_MODULAR_TOOLS = frozenset(
     name for name, tier in TOOL_TIERS.items() if tier == "read"
 )
@@ -76,56 +73,26 @@ WRITE_MODULAR_TOOLS = frozenset(
 )
 
 
-def tool_tier(tool: str) -> str | None:
-    """Return the permission tier for a modular tool (None for legacy tools)."""
-    return TOOL_TIERS.get(tool)
-
-
-def indirect_target_tool(tool: str, arguments: dict[str, Any] | None) -> str | None:
-    """Return the nested target tool name for dispatcher/task-submit calls."""
-    if tool not in {"call_discovered_tool", "task_submit"}:
-        return None
-    if not isinstance(arguments, dict):
-        return None
-    target = arguments.get("tool_name")
-    if isinstance(target, str) and target.strip():
-        return target.strip()
-    return None
-
-
 def authorize_tool_call(
     *,
     tool: str,
     read_only: bool,
     kill_switch: bool,
-    arguments: dict[str, Any] | None = None,
 ) -> str:
     """Enforce the tool-tier gate before a bridge call is spawned.
 
-    Returns the tool tier (``read`` for legacy read/write tools that enforce
-    their own approval argument). Raises :class:`PolicyError` with 423 for a
-    blocked write/exec call and for any call while the Kill Switch is engaged.
-    Indirect calls through ``call_discovered_tool`` and ``task_submit`` are
-    checked against the nested target tool's tier before spawning.
+    Returns the tool tier. Raises :class:`PolicyError` with 423 for a blocked
+    write/exec call and for any call while the Kill Switch is engaged.
     """
     if kill_switch:
         raise PolicyError("Kill Switch is engaged; MCP calls are halted", "KILL_SWITCH", 423)
-    tier = TOOL_TIERS.get(tool, "write" if tool in LEGACY_WRITE_TOOLS else "read")
+    tier = TOOL_TIERS.get(tool, "write")
     if tier in WRITE_TIERS and read_only:
         raise PolicyError(
             "Read-Only Mode is on; write and execute tools are blocked",
             "READ_ONLY",
             423,
         )
-    target = indirect_target_tool(tool, arguments)
-    if target is not None:
-        target_tier = TOOL_TIERS.get(target)
-        if target_tier in WRITE_TIERS and read_only:
-            raise PolicyError(
-                f"Read-Only Mode is on; {target_tier} tool {target!r} is blocked",
-                "READ_ONLY",
-                423,
-            )
     return tier
 
 
@@ -548,10 +515,8 @@ __all__ = [
     "ALLOWED_ACTIONS",
     "ActionGate",
     "TOOL_MANIFEST_PATH",
-    "TOOL_PERMISSIONS",
     "TOOL_TIERS",
     "arguments_hash",
     "authorize_tool_call",
     "token_hash",
-    "tool_tier",
 ]
