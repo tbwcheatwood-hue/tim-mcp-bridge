@@ -1,0 +1,379 @@
+"""Filesystem and network isolation for project code and build scripts.
+
+On Linux the bridge uses bubblewrap (``bwrap``) when available to run project
+code with:
+
+* a private mount namespace where only system directories and safe toolchain
+  roots are visible read-only;
+* the workspace root read-only, with only explicitly allowed write paths
+  mounted read-write;
+* an empty private HOME and scratch TMPDIR;
+* no host network namespace (``--unshare-net``) and no host IPC/UTS/cgroups.
+
+The sandbox fails closed when isolation cannot be established. Setting
+``BRIDGE_SANDBOX=off`` disables it only for an explicit caller that passes
+``allow_unisolated=True`` (used by isolated diagnostics/tests, never by default
+code execution).
+
+This module is standard-library only.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from .permissions import safe_child_env
+
+SANDBOX_MODES = frozenset({"auto", "bwrap", "off"})
+_STATUS_CACHE: dict[str, dict[str, object]] = {}
+_SAFE_HOME_OPT_IN = False
+
+
+class SandboxError(RuntimeError):
+    """Raised when the bridge cannot establish the requested isolation."""
+
+    def __init__(self, message: str, code: str = "SANDBOX_UNAVAILABLE") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+@dataclass
+class SandboxCommand:
+    """Prepared process command with optional private scratch directory."""
+
+    argv: list[str]
+    env: dict[str, str]
+    backend: str
+    isolated: bool
+    scratch_dir: Path | None = None
+    write_paths: list[Path] = field(default_factory=list)
+
+    def cleanup(self) -> None:
+        """Remove the private scratch directory, if one was created."""
+        if self.scratch_dir is not None:
+            path = self.scratch_dir
+            self.scratch_dir = None
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _mode() -> str:
+    raw = os.environ.get("BRIDGE_SANDBOX", "auto").strip().lower()
+    if raw not in SANDBOX_MODES:
+        return "auto"
+    return raw
+
+
+def _bwrap_path() -> str | None:
+    return shutil.which("bwrap")
+
+
+def _probe_bwrap(binary: str) -> tuple[bool, str]:
+    try:
+        completed = subprocess.run(
+            [binary, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=safe_child_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"{exc.__class__.__name__}: {str(exc)[:160]}"
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()[:200]
+        return False, detail or f"bwrap probe exited {completed.returncode}"
+    return True, "bubblewrap probe succeeded"
+
+
+def sandbox_status(refresh: bool = False) -> dict[str, object]:
+    """Return the current sandbox capability without starting project code."""
+    mode = _mode()
+    if not refresh and mode in _STATUS_CACHE:
+        return dict(_STATUS_CACHE[mode])
+    if mode == "off":
+        status: dict[str, object] = {
+            "available": False,
+            "backend": "none",
+            "network": "host",
+            "filesystem": "host",
+            "mode": "off",
+            "detail": "sandbox disabled by BRIDGE_SANDBOX=off",
+        }
+    else:
+        binary = _bwrap_path()
+        if binary is None:
+            status = {
+                "available": False,
+                "backend": "none",
+                "network": "host",
+                "filesystem": "host",
+                "mode": mode,
+                "detail": "bubblewrap (bwrap) not found on PATH",
+            }
+        else:
+            ok, detail = _probe_bwrap(binary)
+            status = {
+                "available": bool(ok),
+                "backend": "bwrap" if ok else "none",
+                "network": "disabled" if ok else "host",
+                "filesystem": "restricted" if ok else "host",
+                "mode": mode,
+                "bwrap_path": binary,
+                "detail": detail,
+            }
+    _STATUS_CACHE[mode] = dict(status)
+    return dict(status)
+
+
+def _system_ro_paths() -> list[Path]:
+    candidates = [Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"), Path("/sbin"), Path("/etc"), Path("/opt")]
+    result: list[Path] = []
+    for candidate in candidates:
+        try:
+            if candidate.exists() and candidate.resolve() not in {p.resolve() for p in result}:
+                result.append(candidate)
+        except OSError:
+            continue
+    return result
+
+
+def _toolchain_ro_paths() -> list[Path]:
+    """Read-only toolchain roots safe to expose (never the whole HOME)."""
+    candidates: list[Path] = []
+    home = Path.home()
+    for path in (
+        home / ".local" / "bin",
+        home / ".local" / "opt",
+        home / ".cargo" / "bin",
+        home / ".cargo" / "registry",
+        home / ".rustup",
+        Path("/usr/local"),
+        Path("/opt"),
+    ):
+        if path.exists():
+            candidates.append(path)
+    # Bind the venv prefix used by the running bridge interpreter so project
+    # commands that invoke sys.executable keep their installed packages.
+    try:
+        prefix = Path(sys_prefix()).resolve()
+    except OSError:
+        prefix = None
+    if prefix is not None and prefix.exists():
+        if not any(prefix == p or prefix.is_relative_to(p.resolve()) for p in [Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"), Path("/opt")]):
+            candidates.append(prefix)
+    # Also expose real toolchain locations resolved through symlinks in
+    # ~/.local/bin (node, flutter, dart) without exposing sibling home data.
+    for tool in ("node", "npm", "npx", "cargo", "rustc", "dart", "flutter", "php", "perl", "python3", "python"):
+        found = shutil.which(tool)
+        if not found:
+            continue
+        try:
+            real = Path(found).resolve()
+        except OSError:
+            continue
+        for candidate in (Path(found).parent, real.parent):
+            if candidate.exists() and not _is_sensitive_home_path(candidate):
+                candidates.append(candidate)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        if _is_sensitive_home_path(resolved):
+            continue
+        seen.add(resolved)
+        unique.append(candidate)
+    return unique
+
+
+def _is_sensitive_home_path(path: Path) -> bool:
+    """Reject HOME itself and likely private user directories."""
+    home = Path.home().resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    if resolved in {Path("/"), home}:
+        return True
+    try:
+        rel = resolved.relative_to(home)
+    except ValueError:
+        return False
+    private = {".ssh", ".gnupg", ".config", ".password-store", ".local/share", ".cache", "Documents", "Downloads", ".mozilla", ".thunderbird"}
+    if not rel.parts:
+        return True
+    return rel.parts[0] in private
+
+
+def sys_prefix() -> str:
+    """Indirection kept tiny for tests and interpreters with unusual prefixes."""
+    import sys
+
+    return sys.prefix
+
+
+def _resolve_inside(root: Path, candidate: Path) -> Path:
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise SandboxError(
+            "path is outside the workspace root", "SANDBOX_PATH_DENIED"
+        )
+    return resolved
+
+
+def _add_bind(argv: list[str], flag: str, source: Path, target: Path | None = None) -> None:
+    if source.exists():
+        argv.extend([flag, str(source), str(source if target is None else target)])
+
+
+def prepare_command(
+    argv: Sequence[str],
+    *,
+    workspace_root: Path,
+    cwd: Path,
+    write_paths: Sequence[Path] = (),
+    env: Mapping[str, str] | None = None,
+    allow_unisolated: bool = False,
+    extra_ro_paths: Sequence[Path] = (),
+) -> SandboxCommand:
+    """Prepare a sandboxed command line and environment.
+
+    Raises :class:`SandboxError` when isolation is unavailable unless the
+    caller explicitly passes ``allow_unisolated=True``.
+    """
+    root = Path(workspace_root).expanduser().resolve()
+    work_dir = Path(cwd).expanduser().resolve()
+    if not root.is_dir():
+        raise SandboxError("workspace root is missing", "SANDBOX_PATH_DENIED")
+    if not work_dir.is_dir():
+        raise SandboxError("working directory is missing", "SANDBOX_PATH_DENIED")
+    if not work_dir.is_relative_to(root):
+        raise SandboxError(
+            "working directory is outside the workspace root", "SANDBOX_PATH_DENIED"
+        )
+
+    allowed_writes: list[Path] = []
+    for raw in write_paths:
+        candidate = Path(raw).expanduser()
+        resolved = _resolve_inside(root, candidate)
+        if resolved.exists() and resolved not in allowed_writes:
+            allowed_writes.append(resolved)
+
+    base_env = safe_child_env(os.environ)
+    if env is not None:
+        provided = safe_child_env(env)
+        # Preserve the bridge-safe marker and explicit non-secret overrides
+        # supplied by internal callers (PATH/locale keys only).
+        for key, value in env.items():
+            if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "BRIDGE_MODE"}:
+                base_env[key] = str(value)
+        if "BRIDGE_MODE" not in base_env and "BRIDGE_MODE" in provided:
+            base_env["BRIDGE_MODE"] = provided["BRIDGE_MODE"]
+
+    status = sandbox_status()
+    if not status.get("available"):
+        if not allow_unisolated:
+            raise SandboxError(
+                "isolated execution is unavailable: "
+                + str(status.get("detail") or "bubblewrap unavailable")
+                + "; install bubblewrap or explicitly allow unisolated test execution",
+                "SANDBOX_UNAVAILABLE",
+            )
+        scratch = Path(tempfile.mkdtemp(prefix="bridge-sandbox-"))
+        try:
+            (scratch / "home").mkdir(mode=0o700)
+            (scratch / "tmp").mkdir(mode=0o700)
+        except OSError:
+            shutil.rmtree(scratch, ignore_errors=True)
+            raise
+        unisolated_env = dict(base_env)
+        unisolated_env["HOME"] = str(scratch / "home")
+        unisolated_env["TMPDIR"] = str(scratch / "tmp")
+        unisolated_env["TMP"] = str(scratch / "tmp")
+        return SandboxCommand(
+            argv=[str(part) for part in argv],
+            env=unisolated_env,
+            backend="none",
+            isolated=False,
+            scratch_dir=scratch,
+            write_paths=allowed_writes,
+        )
+
+    binary = _bwrap_path()
+    if binary is None:
+        raise SandboxError("bubblewrap binary disappeared", "SANDBOX_UNAVAILABLE")
+    scratch = Path(tempfile.mkdtemp(prefix="bridge-sandbox-"))
+    try:
+        (scratch / "home").mkdir(mode=0o700)
+        (scratch / "tmp").mkdir(mode=0o700)
+        sandbox_env = dict(base_env)
+        sandbox_env["HOME"] = "/bridge-scratch/home"
+        sandbox_env["TMPDIR"] = "/bridge-scratch/tmp"
+        sandbox_env["TMP"] = "/bridge-scratch/tmp"
+
+        # Keep the sandboxed child in the same process group as bwrap so the
+        # supervisor's process-group termination also reaps project children.
+        # (--new-session would move the child to a separate session.)
+        bwrap: list[str] = [
+            binary,
+            "--die-with-parent",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+        ]
+        for path in _system_ro_paths():
+            _add_bind(bwrap, "--ro-bind", path)
+        bwrap.extend(["--dev", "/dev", "--proc", "/proc"])
+        for path in _toolchain_ro_paths():
+            _add_bind(bwrap, "--ro-bind", path)
+        for path in extra_ro_paths:
+            candidate = Path(path).expanduser()
+            if candidate.exists() and not _is_sensitive_home_path(candidate):
+                _add_bind(bwrap, "--ro-bind", candidate)
+        # Private writable scratch at a fixed path that cannot collide with a
+        # workspace located under /tmp.
+        bwrap.extend(["--bind", str(scratch), "/bridge-scratch"])
+        # Workspace is read-only by default; only allowed write paths are rw.
+        bwrap.extend(["--ro-bind", str(root), str(root)])
+        for path in allowed_writes:
+            bwrap.extend(["--bind", str(path), str(path)])
+        bwrap.extend(["--chdir", str(work_dir)])
+        # Never let bubblewrap inherit the host process environment: only the
+        # explicit safe --setenv entries below reach project code.
+        bwrap.append("--clearenv")
+        for key, value in sorted(sandbox_env.items()):
+            bwrap.extend(["--setenv", key, value])
+        bwrap.append("--")
+        bwrap.extend(str(part) for part in argv)
+        return SandboxCommand(
+            argv=bwrap,
+            env=sandbox_env,
+            backend="bwrap",
+            isolated=True,
+            scratch_dir=scratch,
+            write_paths=allowed_writes,
+        )
+    except Exception:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+__all__ = [
+    "SANDBOX_MODES",
+    "SandboxCommand",
+    "SandboxError",
+    "prepare_command",
+    "sandbox_status",
+]
