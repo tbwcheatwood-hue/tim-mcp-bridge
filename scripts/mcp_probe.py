@@ -33,7 +33,18 @@ VENV_PYTHON = SDK / "bin" / "python"
 
 DEFAULT_CALLS = ("bridge_health", "bridge_capabilities", "ide_status", "ide_list_projects")
 WRITE_TOOLS = frozenset(
-    {"ide_write_file", "ide_run_task", "ide_start_server", "ide_stop_server"}
+    {
+        "ide_write_file",
+        "ide_run_task",
+        "ide_start_server",
+        "ide_stop_server",
+        "ide_patch_apply",
+        "ide_patch_undo",
+        "build_run",
+        "build_cancel",
+        "build_preview_start",
+        "build_preview_stop",
+    }
 )
 DEFAULT_STARTUP_TIMEOUT = 10.0
 DEFAULT_INIT_TIMEOUT = 20.0
