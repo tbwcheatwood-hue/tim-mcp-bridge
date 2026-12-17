@@ -63,12 +63,33 @@ else
 fi
 
 echo
+echo "-- per-user install --"
+installed_launcher="${BRIDGE_INSTALLED_LAUNCHER:-$HOME/.local/bin/tim-mcp-bridge}"
+if [ -e "$installed_launcher" ]; then
+  if [ -x "$installed_launcher" ]; then
+    ok "installed launcher: $installed_launcher"
+    if BRIDGE_DOCTOR_SKIP_INSTALLED=1 "$installed_launcher" --doctor >/dev/null 2>&1; then
+      ok "installed launcher --doctor passed"
+    else
+      bad "installed launcher --doctor failed ($installed_launcher --doctor)"
+    fi
+  else
+    bad "installed launcher is not executable: $installed_launcher"
+  fi
+else
+  info "no per-user launcher installed (run: scripts/install_bridge.sh install)"
+fi
+
+echo
 echo "-- Gemini CLI --"
 if command -v gemini >/dev/null 2>&1; then
   ok "gemini $(gemini --version 2>/dev/null | head -1)"
   # gemini mcp list writes its server table to stderr, not stdout.
-  if timeout 90 gemini mcp list 2>&1 | grep -q "tim-bridge.*Connected"; then
+  gemini_list=$(timeout 90 gemini mcp list 2>&1 || true)
+  if printf '%s' "$gemini_list" | grep -q "tim-bridge.*Connected"; then
     ok "Gemini sees tim-bridge MCP server (Connected)"
+  elif printf '%s' "$gemini_list" | grep -Eqi "untrusted|Disabled"; then
+    info "Gemini CLI marks this folder untrusted; MCP servers are disabled here (run from a trusted workspace to verify)"
   else
     bad "Gemini does not list tim-bridge as Connected (run: gemini mcp list)"
   fi

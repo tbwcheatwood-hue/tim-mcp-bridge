@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -118,6 +119,74 @@ def test_find_symbols_python_javascript_filters_and_bounds(tmp_path: Path):
     assert bounded["truncated"] is True
 
 
+def test_symbol_cache_reuses_unchanged_files_and_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, ws, service = make_service(tmp_path)
+    module = root / "app" / "mod.py"
+    module.write_text("class Widget:\n    pass\n", encoding="utf-8")
+    web = root / "app" / "web.js"
+    web.write_text("export const theme = 1;\n", encoding="utf-8")
+    calls: list[str] = []
+    original = service._python_symbols
+
+    def counted(text: str, rel: str):
+        calls.append(rel)
+        return original(text, rel)
+
+    monkeypatch.setattr(service, "_python_symbols", counted)
+    first = service.find_symbols(path="app")
+    assert "Widget" in {item["name"] for item in first["symbols"]}
+    assert calls == ["app/mod.py"]
+    assert len(service._symbol_cache) == 2
+
+    calls.clear()
+    second = service.find_symbols(path="app", query="Widget")
+    assert [item["name"] for item in second["symbols"]] == ["Widget"]
+    assert calls == []
+
+    module.write_text("def fresh():\n    pass\n", encoding="utf-8")
+    calls.clear()
+    third = service.find_symbols(path="app")
+    names = {item["name"] for item in third["symbols"]}
+    assert "fresh" in names and "Widget" not in names
+    assert calls == ["app/mod.py"]
+
+    monkeypatch.setattr("bridge.editing.MAX_SYMBOL_CACHE_FILES", 1)
+    service.find_symbols(path="app")
+    assert len(service._symbol_cache) <= 1
+
+
+def test_lsp_dead_session_is_replaced_on_next_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, ws, service = make_service(tmp_path)
+    target = root / "app" / "check.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    script = _fake_lsp_script(root, mode="ok")
+    monkeypatch.setenv(
+        "BRIDGE_LSP_SERVERS",
+        json.dumps({"python": [sys.executable, str(script)]}),
+    )
+    monkeypatch.setenv("BRIDGE_LSP_TIMEOUT", "2")
+    try:
+        first = service.diagnostics("app/check.py")
+        first_pid = int(
+            first["diagnostics"][0]["message"].split("pid=", 1)[1].split(" ", 1)[0]
+        )
+        os.kill(first_pid, signal.SIGKILL)
+        assert _wait_until(lambda: not _processes_with_fragment(str(script)))
+        _assert_dead(first_pid)
+        second = service.diagnostics("app/check.py")
+        second_pid = int(
+            second["diagnostics"][0]["message"].split("pid=", 1)[1].split(" ", 1)[0]
+        )
+        assert second_pid != first_pid
+        assert service._lsp_pool.size() == 1
+    finally:
+        service.close()
+
+
 def test_diagnostics_static_python_json_and_javascript(tmp_path: Path):
     root, ws, service = make_service(tmp_path)
     bad_py = root / "app" / "bad.py"
@@ -153,14 +222,13 @@ def test_diagnostics_static_python_json_and_javascript(tmp_path: Path):
     assert missing["source"] == "unavailable"
 
 
-def _fake_lsp_script(tmp_path: Path, *, mode: str) -> tuple[Path, Path]:
-    pid_file = tmp_path / f"{mode}.pid"
-    script = tmp_path / f"fake_lsp_{mode}.py"
+def _fake_lsp_script(root: Path, *, mode: str) -> Path:
+    directory = root / "lsp"
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / f"fake_lsp_{mode}.py"
     script.write_text(
-        f"""#!{sys.executable}
-import json, os, sys, time
-pid_file = {str(pid_file)!r}
-open(pid_file, "w").write(str(os.getpid()))
+        f"""import json, os, sys, time
+from pathlib import Path
 MODE = {mode!r}
 
 def read_message():
@@ -193,12 +261,28 @@ while True:
             break
         send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{"textDocumentSync": 1}}}}}})
     elif method == "textDocument/didOpen":
-        uri = msg["params"]["textDocument"]["uri"]
+        td = msg["params"]["textDocument"]
+        uri = td["uri"]
+        text = td.get("text", "")
+        first_line = text.splitlines()[0] if text else ""
+        try:
+            (Path(__file__).parent / "write_probe.txt").write_text("bad", encoding="utf-8")
+            write_blocked = False
+        except OSError:
+            write_blocked = True
+        message = (
+            f"fake lsp error pid={{os.getpid()}} home={{os.environ.get('HOME','')}} "
+            f"line0={{first_line}} write_blocked={{write_blocked}}"
+        )
         send({{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
               "params": {{"uri": uri, "diagnostics": [
                   {{"range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 1}}}},
-                    "severity": 1, "code": "FAKE1", "source": "fake-lsp", "message": "fake lsp error"}}
+                    "severity": 1, "code": "FAKE1", "source": "fake-lsp", "message": message}}
               ]}}}})
+    elif method == "textDocument/documentSymbol":
+        send({{"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {{"name": "fake_symbol", "kind": 12, "range": {{"start": {{"line": 0, "character": 0}}}}}}
+        ]}})
     elif method == "shutdown":
         send({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
     elif method == "exit":
@@ -207,7 +291,7 @@ while True:
         encoding="utf-8",
     )
     script.chmod(0o755)
-    return script, pid_file
+    return script
 
 
 def _assert_dead(pid: int) -> None:
@@ -220,38 +304,140 @@ def _assert_dead(pid: int) -> None:
     pytest.fail(f"process {pid} is still alive")
 
 
+def _processes_with_fragment(fragment: str) -> list[int]:
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if fragment in cmdline:
+            found.append(int(entry.name))
+    return found
+
+
+def _wait_until(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return bool(predicate())
+
+
 def test_diagnostics_optional_lsp_success_and_timeout_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     root, ws, service = make_service(tmp_path)
     target = root / "app" / "check.py"
     target.write_text("x = 1\n", encoding="utf-8")
-    script, _ = _fake_lsp_script(tmp_path, mode="ok")
+    script = _fake_lsp_script(root, mode="ok")
     monkeypatch.setenv(
         "BRIDGE_LSP_SERVERS",
         json.dumps({"python": [sys.executable, str(script)]}),
     )
     monkeypatch.setenv("BRIDGE_LSP_TIMEOUT", "2")
-    result = service.diagnostics("app/check.py")
-    assert result["available"] is True
-    assert result["source"] == "lsp"
-    assert result["diagnostics"][0]["message"] == "fake lsp error"
-    assert result["diagnostics"][0]["code"] == "FAKE1"
+    try:
+        result = service.diagnostics("app/check.py")
+        assert result["available"] is True
+        assert result["source"] == "lsp"
+        message = result["diagnostics"][0]["message"]
+        assert message.startswith("fake lsp error")
+        assert "write_blocked=True" in message
+        assert "home=/bridge-scratch/home" in message
+        assert result["diagnostics"][0]["code"] == "FAKE1"
+        assert not (script.parent / "write_probe.txt").exists()
+        scratch_dirs = service._lsp_pool.scratch_dirs()
+        assert scratch_dirs and all(path.is_dir() for path in scratch_dirs)
 
-    hang_script, pid_file = _fake_lsp_script(tmp_path, mode="hang")
+        hang_script = _fake_lsp_script(root, mode="hang")
+        monkeypatch.setenv(
+            "BRIDGE_LSP_SERVERS",
+            json.dumps({"python": [sys.executable, str(hang_script)]}),
+        )
+        monkeypatch.setenv("BRIDGE_LSP_TIMEOUT", "0.4")
+        started = time.monotonic()
+        timed = service.diagnostics("app/check.py")
+        elapsed = time.monotonic() - started
+        assert elapsed < 5
+        assert timed["available"] is True  # static fallback after LSP timeout
+        assert "lsp_error" in timed
+        assert not _processes_with_fragment(str(hang_script))
+    finally:
+        service.close()
+    assert all(not path.exists() for path in scratch_dirs)
+    pid = int(message.split("pid=", 1)[1].split(" ", 1)[0])
+    _assert_dead(pid)
+
+
+def test_lsp_session_reuse_restart_and_idle_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, ws, service = make_service(tmp_path)
+    target = root / "app" / "check.py"
+    target.write_text("# one\n", encoding="utf-8")
+    script = _fake_lsp_script(root, mode="ok")
     monkeypatch.setenv(
         "BRIDGE_LSP_SERVERS",
-        json.dumps({"python": [sys.executable, str(hang_script)]}),
+        json.dumps({"python": [sys.executable, str(script)]}),
     )
-    monkeypatch.setenv("BRIDGE_LSP_TIMEOUT", "0.4")
-    started = time.monotonic()
-    timed = service.diagnostics("app/check.py")
-    elapsed = time.monotonic() - started
-    assert elapsed < 5
-    assert timed["available"] is True  # static fallback after LSP timeout
-    assert "lsp_error" in timed
-    assert pid_file.is_file()
-    _assert_dead(int(pid_file.read_text(encoding="utf-8")))
+    monkeypatch.setenv("BRIDGE_LSP_TIMEOUT", "2")
+    service._lsp_pool.idle_seconds = 0.25
+    try:
+        first = service.diagnostics("app/check.py")
+        second = service.diagnostics("app/check.py")
+        first_msg = first["diagnostics"][0]["message"]
+        second_msg = second["diagnostics"][0]["message"]
+        first_pid = first_msg.split("pid=", 1)[1].split(" ", 1)[0]
+        second_pid = second_msg.split("pid=", 1)[1].split(" ", 1)[0]
+        assert first_pid == second_pid
+        assert service._lsp_pool.size() == 1
+        assert "line0=# one" in first_msg
+
+        target.write_text("# two\n", encoding="utf-8")
+        changed = service.diagnostics("app/check.py")
+        changed_msg = changed["diagnostics"][0]["message"]
+        changed_pid = changed_msg.split("pid=", 1)[1].split(" ", 1)[0]
+        assert changed_pid == first_pid
+        assert "line0=# two" in changed_msg
+
+        symbols = service.find_symbols(path="app/check.py")
+        assert symbols["source"] == "lsp"
+        assert [item["name"] for item in symbols["symbols"]] == ["fake_symbol"]
+        assert service._lsp_pool.size() == 1
+
+        scratch_dirs = service._lsp_pool.scratch_dirs()
+        assert scratch_dirs
+        assert _wait_until(lambda: service._lsp_pool.size() == 0)
+        assert all(not path.exists() for path in scratch_dirs)
+        _assert_dead(int(first_pid))
+    finally:
+        service.close()
+
+
+def test_lsp_sandbox_unavailable_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, ws, service = make_service(tmp_path)
+    target = root / "app" / "check.py"
+    target.write_text("def broken(:\n", encoding="utf-8")
+    script = _fake_lsp_script(root, mode="ok")
+    monkeypatch.setenv(
+        "BRIDGE_LSP_SERVERS",
+        json.dumps({"python": [sys.executable, str(script)]}),
+    )
+    monkeypatch.setenv("BRIDGE_SANDBOX", "off")
+    try:
+        result = service.diagnostics("app/check.py")
+        assert result["available"] is True
+        assert result["source"] == "static"
+        assert "lsp_error" in result
+        assert "isolated execution is unavailable" in result["lsp_error"]
+        assert not (script.parent / "write_probe.txt").exists()
+    finally:
+        service.close()
 
 
 def test_patch_preview_apply_and_undo_multifile(tmp_path: Path):

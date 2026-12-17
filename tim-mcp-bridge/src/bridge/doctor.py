@@ -14,6 +14,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -122,11 +123,90 @@ def _check_mcp_sdk() -> tuple[dict[str, Any], dict[str, Any]]:
     return info, _check("mcp_sdk", True, f"mcp {version or 'unknown'} ({server_api})")
 
 
+def _installed_launcher_from_state(data_path: Path) -> tuple[Path | None, str | None]:
+    """Return an installed launcher path from install metadata, if present."""
+    if os.environ.get("BRIDGE_DOCTOR_SKIP_INSTALLED") == "1":
+        return None, None
+    explicit = os.environ.get("BRIDGE_INSTALLED_LAUNCHER", "").strip()
+    if explicit:
+        return Path(explicit).expanduser(), None
+    state_file = data_path / ".install_state.json"
+    if not state_file.is_file():
+        return None, None
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"cannot read install metadata {state_file}: {type(exc).__name__}"
+    install = state.get("install") if isinstance(state, dict) else None
+    launcher_value = install.get("launcher") if isinstance(install, dict) else None
+    if isinstance(launcher_value, str) and launcher_value.strip():
+        return Path(launcher_value).expanduser(), None
+    return None, None
+
+
+def _check_installed_launcher(
+    path: Path,
+    *,
+    workspace_path: Path,
+    data_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify an installed per-user launcher without creating files."""
+    exists = path.is_file()
+    executable = exists and os.access(path, os.X_OK)
+    info: dict[str, Any] = {
+        "path": str(path),
+        "exists": exists,
+        "executable": executable,
+        "checked_by": "--doctor",
+        "doctor_ok": False,
+    }
+    if not exists:
+        return info, _check("installed_launcher", False, f"installed launcher missing: {path}")
+    if not executable:
+        return info, _check("installed_launcher", False, f"installed launcher is not executable: {path}")
+    env = dict(os.environ)
+    env["BRIDGE_DOCTOR_SKIP_INSTALLED"] = "1"
+    env["BRIDGE_WORKSPACE"] = str(workspace_path)
+    env["BRIDGE_DATA_DIR"] = str(data_path)
+    try:
+        completed = subprocess.run(
+            [str(path), "--doctor"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        return info, _check("installed_launcher", False, f"installed launcher check failed: {info['error']}")
+    doctor_ok = False
+    detail = f"installed launcher --doctor failed (exit {completed.returncode})"
+    try:
+        payload = json.loads(completed.stdout)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        doctor_ok = bool(
+            completed.returncode == 0
+            and payload.get("doctor") is True
+            and payload.get("writes_performed") is False
+            and payload.get("ok") is True
+        )
+        if doctor_ok:
+            detail = f"installed launcher --doctor passed: {path}"
+        elif completed.returncode == 0 and payload.get("ok") is False:
+            detail = f"installed launcher --doctor reported failing checks: {path}"
+    info["doctor_ok"] = doctor_ok
+    return info, _check("installed_launcher", doctor_ok, detail)
+
+
 def build_report(
     *,
     launcher: Path | None = None,
     workspace: Path | None = None,
     data_dir: Path | None = None,
+    installed_launcher: Path | None = None,
 ) -> dict[str, Any]:
     """Collect the read-only environment report without side effects."""
     repo_root = _repo_root()
@@ -261,6 +341,24 @@ def build_report(
         )
     )
 
+    # -- installed per-user launcher (optional, read-only) ----------------
+    installed_info: dict[str, Any] | None = None
+    if installed_launcher is not None:
+        installed_path = installed_launcher.expanduser()
+        metadata_error = None
+    else:
+        installed_path, metadata_error = _installed_launcher_from_state(data_path)
+    if metadata_error is not None:
+        installed_info = {"path": None, "exists": False, "executable": False, "doctor_ok": False, "error": metadata_error}
+        checks.append(_check("installed_launcher", False, metadata_error))
+    elif installed_path is not None:
+        installed_info, installed_check = _check_installed_launcher(
+            installed_path,
+            workspace_path=workspace_path,
+            data_path=data_path,
+        )
+        checks.append(installed_check)
+
     return {
         "ok": all(item["ok"] for item in checks),
         "doctor": True,
@@ -269,6 +367,7 @@ def build_report(
         "writes_performed": False,
         "checks": checks,
         "launcher": launcher_info,
+        "installed_launcher": installed_info,
         "python": python_info,
         "mcp_sdk": mcp_info,
         "workspace": workspace_info,
@@ -283,6 +382,12 @@ def run_doctor(argv: list[str] | None = None) -> int:
         description="Verify the bridge launcher and environment without writing state.",
     )
     parser.add_argument("--launcher", type=Path, default=None, help="Launcher script to verify")
+    parser.add_argument(
+        "--installed-launcher",
+        type=Path,
+        default=None,
+        help="Optional per-user launcher script to verify",
+    )
     parser.add_argument("--workspace", type=Path, default=None, help="Workspace root to verify")
     parser.add_argument("--data-dir", type=Path, default=None, help="State directory to verify")
     args = parser.parse_args(argv)
@@ -290,6 +395,7 @@ def run_doctor(argv: list[str] | None = None) -> int:
         launcher=args.launcher,
         workspace=args.workspace,
         data_dir=args.data_dir,
+        installed_launcher=args.installed_launcher,
     )
     sys.stdout.write(json.dumps(report, indent=2, sort_keys=False) + "\n")
     sys.stdout.flush()

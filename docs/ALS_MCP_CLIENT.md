@@ -28,8 +28,9 @@ at a temporary worktree or patch the installed v0.1.0 archive in place.
 The per-user installer places the stable launcher at
 `~/.local/bin/tim-mcp-bridge` and defaults `BRIDGE_DATA_DIR` to
 `${XDG_DATA_HOME:-~/.local/share}/tim-mcp-bridge`, so user data does not live
-inside the source checkout. The checkout launchers use the checkout's own
-`tim-mcp-bridge/.venv` interpreter and `BRIDGE_DATA_DIR` defaults to
+inside the source checkout. Refresh that launcher after pulling changes with
+`scripts/install_bridge.sh update`. The checkout launchers use the checkout's
+own `tim-mcp-bridge/.venv` interpreter and `BRIDGE_DATA_DIR` defaults to
 `<workspace>/data` unless you set it.
 
 ## Example configuration
@@ -111,6 +112,8 @@ BRIDGE_DATA_DIR=/tmp/tim-bridge-state \
 ```
 
 For the per-user install use `~/.local/bin/tim-mcp-bridge --doctor` and point
-`--server ~/.local/bin/tim-mcp-bridge` at the probe for the same check. A
-`RESULT: handshake, discovery and every call succeeded` line is the proof that
-the configured launcher spoke MCP; a client badge alone is not.
+`--server ~/.local/bin/tim-mcp-bridge` at the probe for the same check. The
+doctor also verifies the installed launcher when `--installed-launcher` or
+install metadata is present. A `RESULT: handshake, discovery and every call
+succeeded` line is the proof that the configured launcher spoke MCP; a client
+badge alone is not.

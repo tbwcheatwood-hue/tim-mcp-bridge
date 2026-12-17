@@ -10,7 +10,7 @@ Validated on 2026-12-17 on Ubuntu 26.04 (x86_64) with Python 3.14.4:
 | Component | Supported range | Tested version |
 | --- | --- | --- |
 | Python | `>=3.10` | 3.14.4 |
-| MCP Python SDK | `mcp>=1.2,<3` | 2.3.0 |
+| MCP Python SDK | `mcp>=2.3,<3` | 2.3.0 |
 | HTTP client (IDE/tests) | `httpx>=0.27,<1` | 0.29.0 |
 | IDE server (optional) | `fastapi>=0.115,<1` | 0.168.1 |
 | IDE server (optional) | `uvicorn>=0.30,<1` | 0.58.0 |
@@ -18,9 +18,15 @@ Validated on 2026-12-17 on Ubuntu 26.04 (x86_64) with Python 3.14.4:
 
 The bridge server supports both the MCP SDK 1.x `FastMCP` API and the 2.x
 `MCPServer` API; `pyproject.toml` and `requirements.txt` keep the range
-`mcp>=1.2,<3`.
+`mcp>=2.3,<3`.
 
 ## Checkout install (reproducible)
+
+After pulling new code, refresh an existing per-user launcher with:
+
+```bash
+./scripts/install_bridge.sh update
+```
 
 From a fresh git checkout at the repository root:
 
@@ -62,14 +68,18 @@ It verifies:
 - the MCP SDK imports and reports its version and server API;
 - the workspace root exists and is a directory;
 - state paths (`BRIDGE_DATA_DIR` or `<workspace>/data`, plus memory, audit, and
-  run-log paths) are valid and their nearest existing parent is writable.
+  run-log paths) are valid and their nearest existing parent is writable;
+- when install metadata exists in the state directory or `--installed-launcher`
+  is passed, the installed per-user launcher exists, is executable and passes
+  its own no-write `--doctor` check.
 
 The doctor never starts the MCP server, never imports/instantiates the
 workspace tools, and never creates a directory, database, audit log, or other
 file. It is safe to run from any working directory, through a symlink, and from
 a checkout whose path contains spaces. Optional overrides:
-`--launcher PATH`, `--workspace PATH`, `--data-dir PATH`, or the environment
-variables `BRIDGE_LAUNCHER`, `BRIDGE_WORKSPACE`, `BRIDGE_DATA_DIR`.
+`--launcher PATH`, `--installed-launcher PATH`, `--workspace PATH`,
+`--data-dir PATH`, or the environment variables `BRIDGE_LAUNCHER`,
+`BRIDGE_WORKSPACE`, `BRIDGE_DATA_DIR`, `BRIDGE_INSTALLED_LAUNCHER`.
 
 The launcher keeps stdout strictly for MCP JSON-RPC frames during normal
 operation; diagnostics go to stderr. Only the explicit `--doctor` command

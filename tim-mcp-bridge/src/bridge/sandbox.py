@@ -8,7 +8,9 @@ code with:
 * the workspace root read-only, with only explicitly allowed write paths
   mounted read-write;
 * an empty private HOME and scratch TMPDIR;
-* no host network namespace (``--unshare-net``) and no host IPC/UTS/cgroups.
+* no host network namespace (``--unshare-net``) by default and no host
+  IPC/UTS/cgroups. An explicit ``allow_network=True`` keeps the network host
+  namespace for operator-approved servers and detached dev servers.
 
 The sandbox fails closed when isolation cannot be established. Setting
 ``BRIDGE_SANDBOX=off`` disables it only for an explicit caller that passes
@@ -54,6 +56,7 @@ class SandboxCommand:
     isolated: bool
     scratch_dir: Path | None = None
     write_paths: list[Path] = field(default_factory=list)
+    network: str = "disabled"
 
     def cleanup(self) -> None:
         """Remove the private scratch directory, if one was created."""
@@ -253,6 +256,7 @@ def prepare_command(
     env: Mapping[str, str] | None = None,
     allow_unisolated: bool = False,
     extra_ro_paths: Sequence[Path] = (),
+    allow_network: bool = False,
 ) -> SandboxCommand:
     """Prepare a sandboxed command line and environment.
 
@@ -303,7 +307,11 @@ def prepare_command(
                 continue
             if key in {"HOME", "TMPDIR", "TMP", "PWD", "OLDPWD"}:
                 continue
-            if key.startswith("BRIDGE_") and key != "BRIDGE_MODE":
+            if key.startswith("BRIDGE_") and key not in {
+                "BRIDGE_MODE",
+                "BRIDGE_WORKSPACE",
+                "BRIDGE_READ_ONLY",
+            }:
                 continue
             if is_secret_env_key(key):
                 continue
@@ -336,6 +344,7 @@ def prepare_command(
             isolated=False,
             scratch_dir=scratch,
             write_paths=allowed_writes,
+            network="host",
         )
 
     binary = _bwrap_path()
@@ -356,20 +365,38 @@ def prepare_command(
         bwrap: list[str] = [
             binary,
             "--die-with-parent",
-            "--unshare-net",
             "--unshare-ipc",
             "--unshare-uts",
             "--unshare-cgroup-try",
         ]
+        if not allow_network:
+            bwrap.append("--unshare-net")
+        mounted: set[Path] = set()
         for path in _system_ro_paths():
             _add_bind(bwrap, "--ro-bind", path)
+            try:
+                mounted.add(path.resolve())
+            except OSError:
+                pass
         bwrap.extend(["--dev", "/dev", "--proc", "/proc"])
         for path in _toolchain_ro_paths():
             _add_bind(bwrap, "--ro-bind", path)
+            try:
+                mounted.add(path.resolve())
+            except OSError:
+                pass
         for path in extra_ro_paths:
             candidate = Path(path).expanduser()
-            if candidate.exists() and not _is_sensitive_home_path(candidate):
-                _add_bind(bwrap, "--ro-bind", candidate)
+            if not candidate.exists() or _is_sensitive_home_path(candidate):
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved in mounted or any(resolved.is_relative_to(item) for item in mounted):
+                continue
+            _add_bind(bwrap, "--ro-bind", resolved)
+            mounted.add(resolved)
         # Private writable scratch at a fixed path that cannot collide with a
         # workspace located under /tmp.
         bwrap.extend(["--bind", str(scratch), "/bridge-scratch"])
@@ -392,6 +419,7 @@ def prepare_command(
             isolated=True,
             scratch_dir=scratch,
             write_paths=allowed_writes,
+            network="host" if allow_network else "disabled",
         )
     except Exception:
         shutil.rmtree(scratch, ignore_errors=True)

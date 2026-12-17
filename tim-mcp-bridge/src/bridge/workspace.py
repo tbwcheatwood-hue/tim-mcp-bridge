@@ -10,6 +10,7 @@ tool either observed the real thing or it reports why it could not.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -71,6 +72,8 @@ MAX_WRITE_BYTES = 1_048_576
 MAX_TREE_ENTRIES = 300
 MAX_TREE_DEPTH = 4
 MAX_TASK_SECONDS = 300
+DEFAULT_SERVER_MAX_SECONDS = 3600
+MAX_SERVER_MAX_SECONDS = 86_400
 MAX_OUTPUT_CHARS = 20_000
 MAX_LOG_BYTES = 2 * 1024 * 1024
 MIN_LOG_BYTES = 256
@@ -118,6 +121,49 @@ def _log_max_bytes() -> int:
     except (TypeError, ValueError):
         value = MAX_LOG_BYTES
     return max(MIN_LOG_BYTES, min(value, MAX_LOG_BYTES_LIMIT))
+
+
+def _server_max_seconds() -> int:
+    raw = os.environ.get("BRIDGE_SERVER_MAX_SECONDS")
+    try:
+        value = int(str(raw).strip()) if raw and raw.strip() else DEFAULT_SERVER_MAX_SECONDS
+    except (TypeError, ValueError):
+        value = DEFAULT_SERVER_MAX_SECONDS
+    return max(1, min(value, MAX_SERVER_MAX_SECONDS))
+
+
+_SERVER_SCRATCH: dict[int, Path] = {}
+_SERVER_PROCS: dict[int, subprocess.Popen[bytes]] = {}
+
+
+def _reap_server_process(pid: int) -> None:
+    proc = _SERVER_PROCS.pop(int(pid), None)
+    if proc is not None:
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.waitpid(int(pid), os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def _cleanup_server_scratch(pid: int) -> None:
+    path = _SERVER_SCRATCH.pop(int(pid), None)
+    if path is not None:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _cleanup_all_server_scratch() -> None:
+    for pid in list(_SERVER_SCRATCH):
+        _cleanup_server_scratch(pid)
+    for pid in list(_SERVER_PROCS):
+        _reap_server_process(pid)
+
+
+atexit.register(_cleanup_all_server_scratch)
 
 
 def _safe_error_summary(exc: BaseException) -> str:
@@ -274,6 +320,7 @@ class Workspace:
         self._run_log_write_failures = 0
         self._last_audit_error: str | None = None
         self._last_run_log_error: str | None = None
+        self._server_timers: dict[int, threading.Timer] = {}
 
     # -- identity / policy ---------------------------------------------------
     def policy(self) -> dict[str, Any]:
@@ -792,6 +839,28 @@ class Workspace:
                 "TASK_NOT_FOUND",
             )
         spec = tasks[task]
+        validated_port: int | None = None
+        if port is not None:
+            try:
+                validated_port = int(port)
+            except (TypeError, ValueError):
+                raise BridgeError("port must be an integer", "INVALID_ARGUMENT") from None
+            if not 0 <= validated_port <= 65535:
+                raise BridgeError("port must be between 0 and 65535", "INVALID_ARGUMENT")
+        try:
+            sandbox_cmd = prepare_command(
+                spec["argv"],
+                workspace_root=self.root,
+                cwd=cwd,
+                write_paths=self._sandbox_write_paths(),
+                env=self._child_env(),
+                allow_unisolated=False,
+                allow_network=True,
+            )
+        except SandboxError as exc:
+            raise BridgeError(
+                f"cannot run server without isolation: {exc.message}", exc.code
+            ) from exc
         run_id = f"run-{int(time.time())}-{os.urandom(3).hex()}"
         logs = self.data / "servers"
         logs.mkdir(parents=True, exist_ok=True)
@@ -799,16 +868,24 @@ class Workspace:
         handle = log_path.open("wb")
         try:
             process = subprocess.Popen(  # noqa: S603 - argv comes from task discovery
-                spec["argv"],
+                sandbox_cmd.argv,
                 cwd=str(cwd),
-                env=self._child_env(),
+                env=sandbox_cmd.env,
                 stdin=subprocess.DEVNULL,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        except OSError as exc:
+            sandbox_cmd.cleanup()
+            raise BridgeError(
+                f"cannot start server task: {exc.__class__.__name__}", "SERVER_START_FAILED"
+            ) from exc
         finally:
             handle.close()
+        _SERVER_PROCS[process.pid] = process
+        if sandbox_cmd.scratch_dir is not None:
+            _SERVER_SCRATCH[process.pid] = sandbox_cmd.scratch_dir
         record = {
             "run_id": run_id,
             "kind": "server",
@@ -816,9 +893,14 @@ class Workspace:
             "command": spec["argv"],
             "cwd": self.relative(cwd),
             "pid": process.pid,
-            "port": int(port) if port else None,
+            "port": validated_port if validated_port else None,
             "log_path": str(log_path),
             "started_at": utc_now(),
+            "sandbox": {
+                "backend": sandbox_cmd.backend,
+                "isolated": sandbox_cmd.isolated,
+                "network": sandbox_cmd.network,
+            },
         }
         self._append(self.runs_path, record)
         servers = self._read_servers()
@@ -827,11 +909,51 @@ class Workspace:
         self._audit("ide_start_server", "ALLOW", {"run_id": run_id, "pid": process.pid})
         time.sleep(0.4)
         alive = process.poll() is None
+        if alive:
+            timer = threading.Timer(
+                _server_max_seconds(), self._expire_server, args=(process.pid, run_id)
+            )
+            timer.daemon = True
+            self._server_timers[process.pid] = timer
+            timer.start()
+        else:
+            _cleanup_server_scratch(process.pid)
+            _reap_server_process(process.pid)
         return {
             **record,
             "status": "started" if alive else "exited",
             "exit_code": None if alive else process.returncode,
         }
+
+    def _expire_server(self, pid: int, run_id: str) -> None:
+        """Stop a server that reached BRIDGE_SERVER_MAX_SECONDS."""
+        self._server_timers.pop(int(pid), None)
+        servers = self._read_servers()
+        if any(int(item.get("pid", -1)) == int(pid) for item in servers):
+            try:
+                process_group = os.getpgid(int(pid))
+            except ProcessLookupError:
+                process_group = None
+            if process_group == int(pid):
+                try:
+                    os.killpg(process_group, signal.SIGTERM)
+                except OSError:
+                    pass
+                time.sleep(0.5)
+                try:
+                    os.killpg(process_group, signal.SIGKILL)
+                except OSError:
+                    pass
+            self._write_servers(
+                [item for item in servers if int(item.get("pid", -1)) != int(pid)]
+            )
+            self._audit(
+                "ide_start_server",
+                "ALLOW",
+                {"pid": int(pid), "run_id": run_id, "reason": "max_lifetime"},
+            )
+        _reap_server_process(int(pid))
+        _cleanup_server_scratch(int(pid))
 
     def stop_server(self, *, pid: int, approve: bool) -> dict[str, Any]:
         self._require_live("ide_stop_server", write=True)
@@ -845,22 +967,37 @@ class Workspace:
                 f"pid {pid} was not started by this bridge; refusing to signal it",
                 "PID_NOT_TRACKED",
             )
+        timer = self._server_timers.pop(int(pid), None)
+        if timer is not None:
+            timer.cancel()
         try:
             process_group = os.getpgid(int(pid))
         except ProcessLookupError:
+            self._write_servers(
+                [item for item in servers if int(item.get("pid", -1)) != int(pid)]
+            )
+            _reap_server_process(int(pid))
+            _cleanup_server_scratch(int(pid))
             return {"pid": pid, "status": "already_stopped", "observed_at": utc_now()}
         if process_group != int(pid):
             raise BridgeError("refusing to signal a process group it does not own", "PID_DENIED")
         os.killpg(process_group, signal.SIGTERM)
         for _ in range(50):
-            try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
-                break
+            proc = _SERVER_PROCS.get(int(pid))
+            if proc is not None:
+                if proc.poll() is not None:
+                    break
+            else:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    break
             time.sleep(0.1)
         else:
             os.killpg(process_group, signal.SIGKILL)
         self._write_servers([item for item in servers if int(item.get("pid", -1)) != int(pid)])
+        _reap_server_process(int(pid))
+        _cleanup_server_scratch(int(pid))
         self._audit("ide_stop_server", "ALLOW", {"pid": pid})
         return {"pid": pid, "status": "stopped", "observed_at": utc_now()}
 
@@ -962,7 +1099,7 @@ class Workspace:
             sandbox_info = {
                 "backend": sandbox_cmd.backend,
                 "isolated": sandbox_cmd.isolated,
-                "network": "disabled" if sandbox_cmd.isolated else "host",
+                "network": sandbox_cmd.network,
             }
             process = subprocess.Popen(  # noqa: S603 - argv comes from task discovery
                 sandbox_cmd.argv,

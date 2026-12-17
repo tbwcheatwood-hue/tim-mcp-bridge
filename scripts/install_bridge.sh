@@ -2,6 +2,8 @@
 # Per-user install, v0.1.0 state migration and rollback for tim-mcp-bridge.
 #   scripts/install_bridge.sh install [--bin-dir DIR] [--data-dir DIR]
 #                                     [--legacy-data DIR] [--workspace DIR]
+#   scripts/install_bridge.sh update [--bin-dir DIR] [--data-dir DIR]
+#                                    [--workspace DIR]
 #   scripts/install_bridge.sh migrate --legacy-data DIR [--data-dir DIR]
 #   scripts/install_bridge.sh rollback [--data-dir DIR]
 #   scripts/install_bridge.sh status [--data-dir DIR]

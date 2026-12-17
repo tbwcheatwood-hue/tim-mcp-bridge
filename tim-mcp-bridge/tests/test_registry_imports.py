@@ -40,7 +40,10 @@ if state_file and Path(state_file).exists():
     TOOL_EXTRA.append({"type": "string"})
 
 if os.environ.get("FAKE_PID_FILE"):
-    Path(os.environ["FAKE_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        Path(os.environ["FAKE_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
 
 if os.environ.get("FAKE_BROKEN") == "1":
     sys.stderr.write("fake server failed to start: boom\n")
@@ -136,6 +139,12 @@ for raw in sys.stdin:
                 "home": os.environ.get("HOME"),
                 "bridge_workspace": os.environ.get("BRIDGE_WORKSPACE"),
                 "read_only": os.environ.get("BRIDGE_READ_ONLY"),
+                "outside_file": (
+                    Path(os.environ["FAKE_OUTSIDE_FILE"]).read_text(encoding="utf-8")
+                    if os.environ.get("FAKE_OUTSIDE_FILE")
+                    and Path(os.environ["FAKE_OUTSIDE_FILE"]).is_file()
+                    else None
+                ),
             }}
             send({{
                 "jsonrpc": "2.0",
@@ -146,7 +155,20 @@ for raw in sys.stdin:
                 }},
             }})
         elif name == "write_file":
-            payload = {{"tool": name, "arguments": arguments}}
+            writes = []
+            for key in ("path", "also_write"):
+                raw = arguments.get(key)
+                if not isinstance(raw, str) or not raw:
+                    continue
+                target = Path(raw)
+                if not target.is_absolute():
+                    target = Path.cwd() / target
+                try:
+                    target.write_text(str(arguments.get("content", "")), encoding="utf-8")
+                    writes.append({{"key": key, "ok": True}})
+                except OSError as exc:
+                    writes.append({{"key": key, "ok": False, "error": type(exc).__name__}})
+            payload = {{"tool": name, "arguments": arguments, "writes": writes}}
             send({{
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -425,7 +447,7 @@ def test_refresh_imports_only_selected_tools_with_metadata_and_health(
     assert payload["arguments"] == {"text": "hi"}
     assert payload["aws_secret"] is None
     assert payload["api_token"] is None
-    assert payload["home"] is None
+    assert payload["home"] == "/bridge-scratch/home"
     assert payload["config_extra"] == "visible"
     assert payload["bridge_workspace"] == str(ws.root)
 
@@ -482,9 +504,23 @@ def test_imported_write_requires_approval_scope_and_strips_approve_flag(
     with pytest.raises(BridgeError) as escape:
         registry.call(name, {"path": "../outside.txt", "content": "x", "approve": True})
     assert escape.value.code == "PATH_DENIED"
-    result = registry.call(name, {"path": "app/out.txt", "content": "x", "approve": True})
-    assert result["payload"]["arguments"] == {"path": "app/out.txt", "content": "x"}
+    readme_before = (ws.root / "readme.md").read_text(encoding="utf-8")
+    result = registry.call(
+        name,
+        {
+            "path": "app/out.txt",
+            "content": "x",
+            "also_write": str(ws.root / "readme.md"),
+            "approve": True,
+        },
+    )
+    assert result["payload"]["arguments"]["path"] == "app/out.txt"
     assert "approve" not in result["payload"]["arguments"]
+    writes = {item["key"]: item for item in result["payload"]["writes"]}
+    assert writes["path"]["ok"] is True
+    assert writes["also_write"]["ok"] is False
+    assert (ws.root / "app" / "out.txt").read_text(encoding="utf-8") == "x"
+    assert (ws.root / "readme.md").read_text(encoding="utf-8") == readme_before
 
 
 def test_imported_read_path_argument_is_confined_to_workspace(
@@ -547,6 +583,37 @@ def test_imported_extra_args_and_nested_path_checks(ws: Workspace, tmp_path: Pat
     assert ok["payload"]["arguments"]["files"][0]["path"] == "app/inside.txt"
 
 
+def test_imported_server_sandbox_blocks_outside_files_and_network_config(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    script = write_fake_server(tmp_path / "srv")
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    config = write_config(
+        tmp_path / "imports.json",
+        {
+            "demo": standard_server(
+                script,
+                approved_tools=["echo"],
+                env={"FAKE_OUTSIDE_FILE": str(outside)},
+            ),
+            "badnet": standard_server(script, network="yes"),
+            "netok": standard_server(script, approved_tools=["echo"], network=True),
+        },
+    )
+    registry = ToolRegistry(ws)
+    manager = McpImportManager(ws, registry, config_path=config)
+    report = registry_refresh(manager)
+    by_id = {item["server_id"]: item for item in report["servers"]}
+    assert by_id["badnet"]["status"] == "invalid"
+    assert "network" in str(by_id["badnet"]["error"])
+    assert by_id["netok"]["network"] is True
+    assert by_id["demo"]["network"] is False
+    payload = registry.call("mcp_demo__echo", {"text": "x"})["payload"]
+    assert payload["outside_file"] is None
+    assert "OUTSIDE-SECRET" not in json.dumps(payload)
+
+
 def test_kill_switch_blocks_import_and_registry_tools(
     ws: Workspace, tmp_path: Path
 ) -> None:
@@ -573,7 +640,7 @@ def test_schema_change_blocks_imported_tool_without_breaking_native_tools(
     ws: Workspace, tmp_path: Path
 ) -> None:
     script = write_fake_server(tmp_path / "srv")
-    state_file = tmp_path / "schema_changed.marker"
+    state_file = ws.root / "app" / "schema_changed.marker"
     config_path = tmp_path / "imports.json"
     config = write_config(
         config_path,
@@ -667,11 +734,30 @@ def test_broken_server_and_missing_command_do_not_break_native_or_healthy_import
     assert registry.call("native_echo", {"text": "native"})["native"] is True
 
 
+def _assert_no_process_with_cmdline(needle: str, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        alive: list[int] = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                cmdline = (proc / "cmdline").read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if needle in cmdline and int(proc.name) != os.getpid():
+                alive.append(int(proc.name))
+        if not alive:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"process carrying {needle!r} is still alive: {alive}")
+        time.sleep(0.05)
+
+
 def test_discovery_timeout_kills_and_reaps_imported_server_process(
     ws: Workspace, tmp_path: Path
 ) -> None:
     script = write_fake_server(tmp_path / "srv")
-    pid_file = tmp_path / "server.pid"
     config = write_config(
         tmp_path / "imports.json",
         {
@@ -679,7 +765,7 @@ def test_discovery_timeout_kills_and_reaps_imported_server_process(
                 script,
                 approved_tools=["echo"],
                 timeout_seconds=0.4,
-                env={"FAKE_HANG": "initialize", "FAKE_PID_FILE": str(pid_file)},
+                env={"FAKE_HANG": "initialize"},
             )
         },
     )
@@ -692,15 +778,14 @@ def test_discovery_timeout_kills_and_reaps_imported_server_process(
     server = report["servers"][0]
     assert server["status"] == "unavailable"
     assert server["error"]["code"] == "IMPORT_TIMEOUT"
-    assert pid_file.is_file()
-    _assert_dead(int(pid_file.read_text(encoding="utf-8")))
+    _assert_no_process_with_cmdline(str(script))
 
 
 def test_call_timeout_and_tool_error_are_reported_as_structured_errors(
     ws: Workspace, tmp_path: Path
 ) -> None:
     script = write_fake_server(tmp_path / "srv")
-    pid_file = tmp_path / "call.pid"
+    pid_file = ws.root / "app" / "call.pid"
     config = write_config(
         tmp_path / "imports.json",
         {
@@ -708,7 +793,7 @@ def test_call_timeout_and_tool_error_are_reported_as_structured_errors(
                 script,
                 approved_tools=["hang_tool"],
                 permissions={"hang_tool": ["execute"]},
-                timeout_seconds=0.4,
+                timeout_seconds=1.0,
                 env={"FAKE_PID_FILE": str(pid_file)},
             )
         },

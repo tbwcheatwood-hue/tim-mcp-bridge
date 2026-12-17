@@ -1,0 +1,34 @@
+{
+  "adapters": [
+    {
+      "id": "recipe_lang",
+      "name": "Recipe Language",
+      "ecosystems": ["recipe_lang"],
+      "markers": ["declarative.marker"],
+      "toolchains": [
+        {
+          "name": "python",
+          "commands": ["{python}"],
+          "required": true
+        }
+      ],
+      "operations": {
+        "test": {
+          "argv": ["{python}", "-c", "print('recipe test ok')"],
+          "label": "recipe test",
+          "trusted": true
+        },
+        "build": {
+          "argv": [
+            "{python}",
+            "-c",
+            "from pathlib import Path; p = Path('dist'); p.mkdir(exist_ok=True); (p / 'out.txt').write_text('built')"
+          ],
+          "label": "recipe build",
+          "trusted": true,
+          "artifacts": ["dist/*"]
+        }
+      }
+    }
+  ]
+}

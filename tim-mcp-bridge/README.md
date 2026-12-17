@@ -18,7 +18,9 @@ child process and speak JSON-RPC over stdin/stdout.
 | `src/bridge/registry.py`, `src/bridge/mcp_imports.py` | Typed tool registry and approved MCP imports |
 | `src/bridge/build_runner.py`, `src/bridge/adapters/` | Typed build workflow and language adapters |
 | `src/bridge/permissions.py`, `src/bridge/sandbox.py` | Coding-mode policy and bubblewrap isolation |
+| `src/bridge/sdk_compat.py` | Capability checks around the MCP SDK surface |
 | `src/bridge/workspace.py` | Path scoping, policy, audit, task execution |
+| `../scripts/install_bridge.sh` | Per-user install, update, status, migration and rollback |
 | `scripts/run_bridge.sh` (repo root) | Launcher every client is configured to spawn |
 | `tests/` | Contract tests: real files, real subprocesses |
 
@@ -29,6 +31,10 @@ cd tim-mcp-bridge
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ```
+
+Requirements pin the tested MCP SDK range (`mcp>=2.3,<3`). To install or
+update the per-user launcher, use `../scripts/install_bridge.sh install` or
+`../scripts/install_bridge.sh update`. See `../docs/INSTALL_COMPATIBILITY.md`.
 
 ## Test
 
@@ -65,6 +71,18 @@ Write/execute (need `approve=true`, `BRIDGE_READ_ONLY=false`, explicit
 `ide_patch_apply`, `ide_patch_undo`, `build_run`, `build_cancel`,
 `build_preview_start`, `build_preview_stop`
 
+## Workflow guide
+
+The server exposes an MCP prompt named `workflow_guide`. Clients can request it
+to get a compact inspect -> search -> plan -> preview/apply -> run -> verify
+workflow without adding another native tool. The same steps are in
+[`docs/WORKFLOW_GUIDE.md`](../docs/WORKFLOW_GUIDE.md).
+
+The MCP SDK adapter lives in `src/bridge/sdk_compat.py`. It checks the installed
+SDK shape and reports `sdk` details in `bridge_health` and
+`bridge_capabilities`. Native tools keep working when optional SDK pieces are
+missing; dynamic imported tools report a clear compatibility error.
+
 See `docs/CLIENT_SETUP.md` for generic stdio setup, `docs/TOOLKIT_QA.md` for
 end-to-end checks, and the focused docs under `docs/` for editing, imports,
 build workflow, adapters and permissions.
@@ -85,6 +103,12 @@ build workflow, adapters and permissions.
 Every allow and deny is appended to `data/bridge_audit.jsonl`; task results are
 kept in `data/bridge_runs.jsonl`. `.env`, `.git`, `.venv`, `node_modules` and key
 material are never readable, and `service_status` only probes loopback.
+
+Builds, tasks, LSP servers, imported MCP servers and detached dev servers run
+under bubblewrap where available. Imported servers and LSP servers have no
+network by default; imported servers get write scope only for approved write
+calls. `ide_start_server` keeps host network for loopback dev servers and has a
+bounded lifetime.
 
 A refusal is a normal result, never an exception the model has to guess at:
 

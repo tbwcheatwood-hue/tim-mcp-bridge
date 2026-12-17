@@ -25,10 +25,13 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from .contracts import Diagnostic
+from .sandbox import prepare_command
 from .workspace import (
     MAX_WRITE_BYTES,
     SKIP_DIRS,
@@ -49,6 +52,10 @@ MAX_DIFF_CHARS = 20_000
 TOTAL_DIFF_CHARS = 80_000
 MAX_LSP_MESSAGE_BYTES = 4 * 1024 * 1024
 DEFAULT_LSP_TIMEOUT = 5.0
+DEFAULT_LSP_IDLE_SECONDS = 60.0
+DEFAULT_LSP_MAX_SESSIONS = 4
+MAX_SYMBOL_CACHE_FILES = 2000
+MAX_LSP_NOTIFICATIONS = 200
 
 EXT_LANGUAGE = {
     ".py": "python",
@@ -201,6 +208,22 @@ def _safe_child_env() -> dict[str, str]:
     return env
 
 
+def _lsp_idle_seconds() -> float:
+    try:
+        value = float(os.environ.get("BRIDGE_LSP_IDLE_SECONDS", str(DEFAULT_LSP_IDLE_SECONDS)))
+    except ValueError:
+        value = DEFAULT_LSP_IDLE_SECONDS
+    return max(0.05, min(value, 3600.0))
+
+
+def _lsp_max_sessions() -> int:
+    try:
+        value = int(os.environ.get("BRIDGE_LSP_MAX_SESSIONS", str(DEFAULT_LSP_MAX_SESSIONS)))
+    except (TypeError, ValueError):
+        value = DEFAULT_LSP_MAX_SESSIONS
+    return max(1, min(value, 16))
+
+
 def _clamp(value: int, low: int, high: int) -> int:
     try:
         parsed = int(value)
@@ -265,26 +288,101 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> 
 class _LspSession:
     """Tiny bounded LSP client over Content-Length JSON-RPC stdio."""
 
-    def __init__(self, argv: list[str], *, cwd: Path, timeout: float) -> None:
-        self.argv = argv
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        timeout: float,
+        workspace_root: Path | None = None,
+    ) -> None:
+        self.argv = list(argv)
         self.cwd = cwd
+        self.workspace_root = (workspace_root or cwd).resolve()
         self.timeout = timeout
-        self.proc = subprocess.Popen(  # noqa: S603 - operator-configured argv list
-            argv,
-            cwd=str(cwd),
+        extra_ro_paths: list[Path] = []
+        for part in self.argv:
+            candidate = Path(part).expanduser()
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_file() and not resolved.is_relative_to(self.workspace_root):
+                if resolved not in extra_ro_paths:
+                    extra_ro_paths.append(resolved)
+        self._sandbox_command = prepare_command(
+            self.argv,
+            workspace_root=self.workspace_root,
+            cwd=cwd,
+            write_paths=(),
             env=_safe_child_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-            start_new_session=True,
+            allow_unisolated=False,
+            extra_ro_paths=extra_ro_paths,
         )
+        try:
+            self.proc = subprocess.Popen(  # noqa: S603 - operator-configured argv list
+                self._sandbox_command.argv,
+                cwd=str(cwd),
+                env=self._sandbox_command.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+                start_new_session=True,
+            )
+        except Exception:
+            self._sandbox_command.cleanup()
+            raise
         self._inbox: queue.Queue[Any] = queue.Queue()
         self._next_id = 0
         self._notifications: list[dict[str, Any]] = []
+        self._opened_uris: set[str] = set()
         self._closed = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+
+    @property
+    def sandbox_scratch_dir(self) -> Path | None:
+        return self._sandbox_command.scratch_dir
+
+    def is_alive(self) -> bool:
+        return not self._closed and self.proc.poll() is None
+
+    def _remember_notification(self, message: dict[str, Any]) -> None:
+        self._notifications.append(message)
+        if len(self._notifications) > MAX_LSP_NOTIFICATIONS:
+            del self._notifications[: len(self._notifications) - MAX_LSP_NOTIFICATIONS]
+
+    def clear_notifications(self, method: str, predicate: Any) -> None:
+        self._notifications = [
+            item
+            for item in self._notifications
+            if not (item.get("method") == method and predicate(item.get("params")))
+        ]
+
+    def open_document(self, uri: str, language_id: str, text: str) -> None:
+        """Open or refresh one document on this warm session."""
+        self.clear_notifications(
+            "textDocument/publishDiagnostics",
+            lambda params: isinstance(params, dict) and params.get("uri") == uri,
+        )
+        if uri in self._opened_uris:
+            self.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            self._opened_uris.discard(uri)
+        self.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": language_id,
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        )
+        self._opened_uris.add(uri)
 
     def _read_loop(self) -> None:
         stdout = self.proc.stdout
@@ -350,7 +448,7 @@ class _LspSession:
             if not isinstance(message, dict):
                 continue
             if "method" in message:
-                self._notifications.append(message)
+                self._remember_notification(message)
                 continue
             if message.get("id") == request_id:
                 if "error" in message:
@@ -386,7 +484,7 @@ class _LspSession:
             if "method" in message:
                 if message.get("method") == method and predicate(message.get("params")):
                     return message
-                self._notifications.append(message)
+                self._remember_notification(message)
                 continue
 
     def close(self) -> None:
@@ -409,14 +507,154 @@ class _LspSession:
                 except OSError:
                     pass
         finally:
-            if self.proc.poll() is None:
-                try:
-                    self.proc.wait(timeout=0.3)
-                except subprocess.TimeoutExpired:
+            try:
+                if self.proc.poll() is None:
+                    try:
+                        self.proc.wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        _kill_process_group(self.proc)
+                else:
                     _kill_process_group(self.proc)
+                self._reader.join(timeout=1.0)
+            finally:
+                self._sandbox_command.cleanup()
+
+
+class _LspPoolEntry:
+    """One reusable LSP session tracked by the idle pool."""
+
+    __slots__ = ("key", "session", "language", "argv", "last_used")
+
+    def __init__(
+        self,
+        key: tuple[str, str, tuple[str, ...]],
+        session: _LspSession,
+        language: str,
+        argv: list[str],
+    ) -> None:
+        self.key = key
+        self.session = session
+        self.language = language
+        self.argv = list(argv)
+        self.last_used = time.monotonic()
+
+
+class _LspPool:
+    """Bounded warm LSP session pool with idle expiry and scratch cleanup."""
+
+    def __init__(
+        self,
+        ws: Workspace,
+        *,
+        max_sessions: int | None = None,
+        idle_seconds: float | None = None,
+    ) -> None:
+        self.ws = ws
+        self.max_sessions = max_sessions if max_sessions is not None else _lsp_max_sessions()
+        self.idle_seconds = idle_seconds if idle_seconds is not None else _lsp_idle_seconds()
+        self._entries: dict[tuple[str, str, tuple[str, ...]], _LspPoolEntry] = {}
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._reaper: threading.Thread | None = None
+        self._closed = False
+
+    @staticmethod
+    def _close_entry(entry: _LspPoolEntry) -> None:
+        try:
+            entry.session.close()
+        except Exception:  # noqa: BLE001 - cleanup must never mask result
+            pass
+
+    def _ensure_reaper_locked(self) -> None:
+        if self._closed or self._reaper is not None:
+            return
+        thread = threading.Thread(
+            target=self._reaper_loop,
+            name="bridge-lsp-reaper",
+            daemon=True,
+        )
+        self._reaper = thread
+        thread.start()
+
+    def _reaper_loop(self) -> None:
+        while not self._stop.is_set():
+            interval = max(0.05, min(max(float(self.idle_seconds) / 2, 0.05), 0.5))
+            if self._stop.wait(interval):
+                return
+            self.prune()
+
+    def prune(self) -> None:
+        expired: list[_LspPoolEntry] = []
+        now = time.monotonic()
+        with self._lock:
+            idle = max(0.05, float(self.idle_seconds))
+            for key, entry in list(self._entries.items()):
+                if now - entry.last_used >= idle:
+                    expired.append(self._entries.pop(key))
+        for entry in expired:
+            self._close_entry(entry)
+
+    def checkout(self, key: tuple[str, str, tuple[str, ...]]) -> _LspPoolEntry | None:
+        dead: _LspPoolEntry | None = None
+        with self._lock:
+            entry = self._entries.pop(key, None)
+            if entry is None:
+                return None
+            if entry.session.is_alive():
+                entry.last_used = time.monotonic()
+                return entry
+            dead = entry
+        self._close_entry(dead)
+        return None
+
+    def accept(self, entry: _LspPoolEntry) -> None:
+        evicted: list[_LspPoolEntry] = []
+        with self._lock:
+            if self._closed:
+                evicted.append(entry)
             else:
-                _kill_process_group(self.proc)
-            self._reader.join(timeout=1.0)
+                entry.last_used = time.monotonic()
+                existing = self._entries.pop(entry.key, None)
+                if existing is not None:
+                    evicted.append(existing)
+                self._entries[entry.key] = entry
+                limit = max(1, int(self.max_sessions))
+                while len(self._entries) > limit:
+                    oldest = min(self._entries.values(), key=lambda item: item.last_used)
+                    self._entries.pop(oldest.key, None)
+                    evicted.append(oldest)
+                self._ensure_reaper_locked()
+        for item in evicted:
+            self._close_entry(item)
+
+    def discard(self, entry: _LspPoolEntry) -> None:
+        self._close_entry(entry)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def scratch_dirs(self) -> list[Path]:
+        with self._lock:
+            result: list[Path] = []
+            for entry in self._entries.values():
+                scratch = entry.session.sandbox_scratch_dir
+                if scratch is not None:
+                    result.append(scratch)
+            return result
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._stop.set()
+            entries = list(self._entries.values())
+            self._entries.clear()
+            reaper = self._reaper
+            self._reaper = None
+        for entry in entries:
+            self._close_entry(entry)
+        if reaper is not None and reaper is not threading.current_thread():
+            reaper.join(timeout=1.0)
 
 
 class EditingService:
@@ -426,6 +664,20 @@ class EditingService:
         self.ws = ws
         self._previews: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._patch_op_lock = threading.RLock()
+        self._symbol_cache: OrderedDict[str, tuple[tuple[int, int, str], list[dict[str, Any]]]] = OrderedDict()
+        self._symbol_lock = threading.Lock()
+        self._lsp_pool = _LspPool(ws)
+        self._lsp_use_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, self._lsp_pool.close)
+
+    def close(self) -> None:
+        """Close warm LSP sessions and remove their scratch directories."""
+        self._lsp_pool.close()
+        try:
+            self._finalizer.detach()
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- shared helpers ------------------------------------------------------
     @property
@@ -792,6 +1044,31 @@ class EditingService:
             value = DEFAULT_LSP_TIMEOUT
         return max(0.2, min(value, 30.0))
 
+    def _lsp_acquire(self, argv: list[str], language: str, timeout: float) -> _LspPoolEntry:
+        """Return a warm session or start and initialize a new one.
+        Callers hold ``self._lsp_use_lock``.
+        """
+        key = (str(self.ws.root), language, tuple(argv))
+        entry = self._lsp_pool.checkout(key)
+        if entry is not None:
+            entry.session.timeout = timeout
+            return entry
+        session = _LspSession(
+            argv,
+            cwd=self.ws.root,
+            timeout=timeout,
+            workspace_root=self.ws.root,
+        )
+        try:
+            self._lsp_initialize(session, timeout)
+        except Exception:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return _LspPoolEntry(key, session, language, argv)
+
     def _lsp_initialize(self, session: _LspSession, timeout: float) -> None:
         root_uri = self.ws.root.as_uri()
         session.request(
@@ -820,67 +1097,64 @@ class EditingService:
         language: str,
         timeout: float,
     ) -> dict[str, Any]:
-        session: _LspSession | None = None
-        try:
-            session = _LspSession(argv, cwd=self.ws.root, timeout=timeout)
-            self._lsp_initialize(session, timeout)
-            uri = target.resolve().as_uri()
-            text = target.read_text(encoding="utf-8", errors="replace")
-            session.notify(
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": LSP_LANGUAGE_IDS.get(language, language),
-                        "version": 1,
-                        "text": text,
-                    }
-                },
-            )
-            notification = session.wait_for_notification(
-                "textDocument/publishDiagnostics",
-                lambda params: isinstance(params, dict) and params.get("uri") == uri,
-                timeout=timeout,
-            )
-            timed_out = notification is None
-            diagnostics: list[dict[str, Any]] = []
-            if notification is not None:
-                items = (notification.get("params") or {}).get("diagnostics") or []
-                for item in items[:500]:
-                    if not isinstance(item, dict):
-                        continue
-                    severity_map = {1: "error", 2: "warning", 3: "information", 4: "hint"}
-                    try:
-                        severity = severity_map.get(int(item.get("severity", 1)), "error")
-                    except (TypeError, ValueError):
-                        severity = "error"
-                    start = ((item.get("range") or {}).get("start") or {})
-                    code = item.get("code")
-                    if isinstance(code, dict):
-                        code = code.get("value")
-                    diagnostics.append(
-                        Diagnostic(
-                            severity=severity,
-                            message=str(item.get("message") or "")[:2000],
-                            path=rel,
-                            line=int(start.get("line", 0)) + 1 if isinstance(start, dict) else None,
-                            column=int(start.get("character", 0)) + 1 if isinstance(start, dict) else None,
-                            code=str(code) if code is not None else None,
-                            source=str(item.get("source") or "lsp"),
-                        ).to_dict()
-                    )
-            return {
-                "available": True,
-                "source": "lsp",
-                "diagnostics": diagnostics,
-                "timed_out": timed_out,
-            }
-        finally:
-            if session is not None:
-                try:
-                    session.close()
-                except Exception:  # noqa: BLE001 - cleanup must never mask result
-                    pass
+        with self._lsp_use_lock:
+            entry: _LspPoolEntry | None = None
+            healthy = False
+            try:
+                entry = self._lsp_acquire(argv, language, timeout)
+                session = entry.session
+                uri = target.resolve().as_uri()
+                text = target.read_text(encoding="utf-8", errors="replace")
+                session.open_document(
+                    uri,
+                    LSP_LANGUAGE_IDS.get(language, language),
+                    text,
+                )
+                notification = session.wait_for_notification(
+                    "textDocument/publishDiagnostics",
+                    lambda params: isinstance(params, dict) and params.get("uri") == uri,
+                    timeout=timeout,
+                )
+                timed_out = notification is None
+                diagnostics: list[dict[str, Any]] = []
+                if notification is not None:
+                    items = (notification.get("params") or {}).get("diagnostics") or []
+                    for item in items[:500]:
+                        if not isinstance(item, dict):
+                            continue
+                        severity_map = {1: "error", 2: "warning", 3: "information", 4: "hint"}
+                        try:
+                            severity = severity_map.get(int(item.get("severity", 1)), "error")
+                        except (TypeError, ValueError):
+                            severity = "error"
+                        start = ((item.get("range") or {}).get("start") or {})
+                        code = item.get("code")
+                        if isinstance(code, dict):
+                            code = code.get("value")
+                        diagnostics.append(
+                            Diagnostic(
+                                severity=severity,
+                                message=str(item.get("message") or "")[:2000],
+                                path=rel,
+                                line=int(start.get("line", 0)) + 1 if isinstance(start, dict) else None,
+                                column=int(start.get("character", 0)) + 1 if isinstance(start, dict) else None,
+                                code=str(code) if code is not None else None,
+                                source=str(item.get("source") or "lsp"),
+                            ).to_dict()
+                        )
+                    healthy = True
+                return {
+                    "available": True,
+                    "source": "lsp",
+                    "diagnostics": diagnostics,
+                    "timed_out": timed_out,
+                }
+            finally:
+                if entry is not None:
+                    if healthy:
+                        self._lsp_pool.accept(entry)
+                    else:
+                        self._lsp_pool.discard(entry)
 
     def _lsp_symbols(
         self,
@@ -890,81 +1164,114 @@ class EditingService:
         language: str,
         timeout: float,
     ) -> list[dict[str, Any]] | None:
-        session: _LspSession | None = None
-        try:
-            session = _LspSession(argv, cwd=self.ws.root, timeout=timeout)
-            self._lsp_initialize(session, timeout)
-            uri = target.resolve().as_uri()
-            text = target.read_text(encoding="utf-8", errors="replace")
-            session.notify(
-                "textDocument/didOpen",
-                {
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": LSP_LANGUAGE_IDS.get(language, language),
-                        "version": 1,
-                        "text": text,
-                    }
-                },
-            )
-            response = session.request(
-                "textDocument/documentSymbol",
-                {"textDocument": {"uri": uri}},
-                timeout=timeout,
-            )
-            raw = response.get("result")
-            if not isinstance(raw, list):
-                return None
-            symbols: list[dict[str, Any]] = []
-
-            def add_item(item: dict[str, Any], container: str | None = None) -> None:
-                name = item.get("name")
-                if not isinstance(name, str):
-                    return
-                range_obj = item.get("selectionRange") or item.get("range") or {}
-                start = range_obj.get("start") if isinstance(range_obj, dict) else {}
-                line = int(start.get("line", 0)) + 1 if isinstance(start, dict) else 1
-                column = int(start.get("character", 0)) + 1 if isinstance(start, dict) else 1
-                kind = LSP_SYMBOL_KINDS.get(item.get("kind"), "symbol")
-                symbols.append(
-                    {
-                        "name": name,
-                        "kind": kind,
-                        "path": rel,
-                        "line": line,
-                        "column": column,
-                        "container": container,
-                        "language": language,
-                    }
+        with self._lsp_use_lock:
+            entry: _LspPoolEntry | None = None
+            healthy = False
+            try:
+                entry = self._lsp_acquire(argv, language, timeout)
+                session = entry.session
+                uri = target.resolve().as_uri()
+                text = target.read_text(encoding="utf-8", errors="replace")
+                session.open_document(
+                    uri,
+                    LSP_LANGUAGE_IDS.get(language, language),
+                    text,
                 )
-                for child in item.get("children") or []:
-                    if isinstance(child, dict):
-                        add_item(child, name)
+                response = session.request(
+                    "textDocument/documentSymbol",
+                    {"textDocument": {"uri": uri}},
+                    timeout=timeout,
+                )
+                raw = response.get("result")
+                if not isinstance(raw, list):
+                    return None
+                symbols: list[dict[str, Any]] = []
 
-            for item in raw:
-                if isinstance(item, dict):
-                    if "location" in item and isinstance(item.get("location"), dict):
-                        location = item["location"]
-                        start = (location.get("range") or {}).get("start") or {}
-                        item = {
-                            "name": item.get("name"),
-                            "kind": item.get("kind"),
-                            "selectionRange": {"start": start},
-                            "children": [],
+                def add_item(item: dict[str, Any], container: str | None = None) -> None:
+                    name = item.get("name")
+                    if not isinstance(name, str):
+                        return
+                    range_obj = item.get("selectionRange") or item.get("range") or {}
+                    start = range_obj.get("start") if isinstance(range_obj, dict) else {}
+                    line = int(start.get("line", 0)) + 1 if isinstance(start, dict) else 1
+                    column = int(start.get("character", 0)) + 1 if isinstance(start, dict) else 1
+                    kind = LSP_SYMBOL_KINDS.get(item.get("kind"), "symbol")
+                    symbols.append(
+                        {
+                            "name": name,
+                            "kind": kind,
+                            "path": rel,
+                            "line": line,
+                            "column": column,
+                            "container": container,
+                            "language": language,
                         }
-                        container = item.get("containerName")
-                        if container:
-                            item["children"] = []
-                    add_item(item)
-            return symbols
-        except Exception:  # noqa: BLE001 - fall back to static symbols
+                    )
+                    for child in item.get("children") or []:
+                        if isinstance(child, dict):
+                            add_item(child, name)
+
+                for item in raw:
+                    if isinstance(item, dict):
+                        if "location" in item and isinstance(item.get("location"), dict):
+                            location = item["location"]
+                            start = (location.get("range") or {}).get("start") or {}
+                            item = {
+                                "name": item.get("name"),
+                                "kind": item.get("kind"),
+                                "selectionRange": {"start": start},
+                                "children": [],
+                            }
+                            container = item.get("containerName")
+                            if container:
+                                item["children"] = []
+                        add_item(item)
+                healthy = True
+                return symbols
+            except Exception:  # noqa: BLE001 - fall back to static symbols
+                return None
+            finally:
+                if entry is not None:
+                    if healthy:
+                        self._lsp_pool.accept(entry)
+                    else:
+                        self._lsp_pool.discard(entry)
+
+    def _cached_static_symbols(
+        self,
+        candidate: Path,
+        rel: str,
+        detected: str,
+    ) -> list[dict[str, Any]] | None:
+        """Cache static symbols keyed by path, mtime, size and language."""
+        try:
+            stat_result = candidate.stat()
+        except OSError:
             return None
-        finally:
-            if session is not None:
-                try:
-                    session.close()
-                except Exception:  # noqa: BLE001
-                    pass
+        signature = (stat_result.st_mtime_ns, stat_result.st_size, detected)
+        with self._symbol_lock:
+            cached = self._symbol_cache.get(rel)
+            if cached is not None and cached[0] == signature:
+                self._symbol_cache.move_to_end(rel)
+                limit = max(1, int(MAX_SYMBOL_CACHE_FILES))
+                while len(self._symbol_cache) > limit:
+                    self._symbol_cache.popitem(last=False)
+                return cached[1]
+        try:
+            text = candidate.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        if detected == "python":
+            extracted = self._python_symbols(text, rel)
+        else:
+            extracted = self._regex_symbols(text, rel, detected)
+        with self._symbol_lock:
+            self._symbol_cache[rel] = (signature, extracted)
+            self._symbol_cache.move_to_end(rel)
+            limit = max(1, int(MAX_SYMBOL_CACHE_FILES))
+            while len(self._symbol_cache) > limit:
+                self._symbol_cache.popitem(last=False)
+        return extracted
 
     def find_symbols(
         self,
@@ -995,10 +1302,6 @@ class EditingService:
             if size > MAX_SEARCH_FILE_BYTES:
                 truncated = True
                 continue
-            try:
-                text = candidate.read_bytes().decode("utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
             rel = self._rel(candidate)
             detected = _language_for(candidate)
             if detected is None:
@@ -1018,10 +1321,9 @@ class EditingService:
                         extracted = lsp_result
                         source = "lsp"
             if extracted is None:
-                if detected == "python":
-                    extracted = self._python_symbols(text, rel)
-                else:
-                    extracted = self._regex_symbols(text, rel, detected)
+                extracted = self._cached_static_symbols(candidate, rel, detected)
+                if extracted is None:
+                    continue
             for symbol in extracted:
                 if language_filter and symbol.get("language") != language_filter:
                     continue
@@ -1472,10 +1774,21 @@ class EditingService:
                 pass
 
     def patch_apply(self, patch_id: str, approve: bool = False) -> dict[str, Any]:
+        with self._patch_op_lock:
+            return self._patch_apply_locked(patch_id, approve=approve)
+
+    def _patch_apply_locked(self, patch_id: str, approve: bool = False) -> dict[str, Any]:
         with self._lock:
             record = self._previews.get(patch_id)
         if record is None:
             raise BridgeError(f"unknown or expired patch preview: {patch_id}", "PATCH_NOT_FOUND")
+        if record.get("status") == "applied":
+            self._audit(
+                "ide_patch_apply",
+                "DENY",
+                {"code": "STALE_PATCH", "patch_id": patch_id},
+            )
+            raise BridgeError(f"patch was already applied: {patch_id}", "STALE_PATCH")
         entries = record["entries"]
         # Enforce write scope and approval for every affected path first.
         resolved_entries: list[dict[str, Any]] = []
@@ -1589,7 +1902,8 @@ class EditingService:
             ) from exc
 
         with self._lock:
-            self._previews.pop(patch_id, None)
+            record["status"] = "applied"
+            record["applied_at"] = undo_record["applied_at"]
         self._audit(
             "ide_patch_apply",
             "ALLOW",
@@ -1612,6 +1926,10 @@ class EditingService:
         }
 
     def patch_undo(self, patch_id: str, approve: bool = False) -> dict[str, Any]:
+        with self._patch_op_lock:
+            return self._patch_undo_locked(patch_id, approve=approve)
+
+    def _patch_undo_locked(self, patch_id: str, approve: bool = False) -> dict[str, Any]:
         self.ws._require_live("ide_patch_undo", write=True)
         undo_path = self._record_path(patch_id)
         if not undo_path.is_file():

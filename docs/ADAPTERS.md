@@ -69,11 +69,21 @@ Validated on this Linux x86_64 host during development:
 
 - **verified**: Python (`pytest`, zipapp build), Node/npm JavaScript scripts
   (`node --test`, build script), C/C++ CMake build (`gcc`, `cmake`, `make`),
-  Rust/Cargo offline build/test, Dart native executable compile, Bash syntax
-  check (`bash -n`), PHP syntax check (`php -l`).
+  Rust/Cargo offline build/test, Dart native executable compile, Flutter widget
+  test/analyze/format on a real fixture (`flutter test`, `flutter analyze`,
+  `dart format`), Bash syntax check (`bash -n`), PHP syntax check (`php -l`).
 - **implemented_unverified**: TypeScript/React/Vue/Svelte/Electron markers,
-  pnpm/Yarn/Bun package managers, static HTML/CSS preview, Flutter builds,
-  Tauri, SQL disposable SQLite test runner, Perl, and declarative recipes.
+  pnpm/Yarn/Bun package managers, static HTML/CSS preview, Flutter APK/AAB
+  builds, Tauri, SQL disposable SQLite test runner, Perl, and declarative
+  recipes.
+- **Committed adapter fixtures** live under
+  `tim-mcp-bridge/tests/fixtures/toolkit/{go_app,jvm_app,dotnet_app,flutter_app,recipe_app}`.
+  Tests copy fixtures to temp directories, run real toolchains when present,
+  and skip only when the toolchain is absent. Go, JVM and .NET fixture tests
+  were added here but skipped on this host because their toolchains are not
+  installed; those adapters stay honest as `missing_toolchain`/unverified. The
+  declarative fixture recipe runs real Python tasks but stays
+  `implemented_unverified` by contract.
 - **missing_toolchain** examples on this host: Go, JVM (Java/Kotlin/Scala/
   Groovy, Maven/Gradle/sbt), .NET, Zig, Ruby, Lua, Elixir, Erlang, Haskell,
   OCaml, Julia, R, SwiftPM, Android Gradle, PowerShell, Lisp/SBCL, Fortran,

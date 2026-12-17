@@ -26,6 +26,7 @@ from bridge.install import (  # noqa: E402
     migrate_legacy_state,
     rollback_migration,
     state_status,
+    update_launcher,
 )
 
 # Exact v0.1.0 schema from bridge.memory._MIGRATION_V1.
@@ -481,6 +482,110 @@ def test_install_cli_migrate_rollback_and_status(tmp_path: Path) -> None:
     assert not (target / "memory.db").exists()
     assert not (target / "audit.jsonl").exists()
     _assert_hashes(legacy, legacy_hashes)
+
+
+def test_update_launcher_refreshes_metadata_and_preserves_state(tmp_path: Path) -> None:
+    data_dir = tmp_path / "update data"
+    data_hashes = _create_v010_state(data_dir, marker="update")
+    bin_dir = tmp_path / "update bin"
+    workspace = tmp_path / "update workspace"
+    workspace.mkdir()
+    initial = install_launcher(
+        repo_root=REPO_ROOT,
+        bin_dir=bin_dir,
+        data_dir=data_dir,
+        workspace=workspace,
+    )
+    state_before = json.loads((data_dir / ".install_state.json").read_text(encoding="utf-8"))
+    installed_at = state_before["install"]["installed_at"]
+    repo_copy = _copy_repo_with_spaces(tmp_path)
+
+    updated = update_launcher(repo_root=repo_copy, data_dir=data_dir)
+    assert updated["ok"] is True
+    assert updated["updated"] is True
+    assert updated["status"] == "updated"
+    assert updated["launcher"] == initial["launcher"]
+    assert updated["repo_root"] == str(repo_copy.resolve())
+    assert updated["previous_repo_root"] == str(REPO_ROOT.resolve())
+    assert updated["installed_at"] == installed_at
+    assert updated["updated_at"]
+    assert updated["workspace"] == str(workspace.resolve())
+    content = Path(updated["launcher"]).read_text(encoding="utf-8")
+    assert str(repo_copy.resolve() / "scripts" / "run_bridge.sh") in content
+    state_after = json.loads((data_dir / ".install_state.json").read_text(encoding="utf-8"))
+    assert state_after["install"]["installed_at"] == installed_at
+    assert state_after["install"]["updated_at"] == updated["updated_at"]
+    assert state_after["migrations"] == state_before["migrations"]
+    _assert_hashes(data_dir, data_hashes)
+
+    missing = tmp_path / "never installed"
+    with pytest.raises(InstallError):
+        update_launcher(data_dir=missing)
+    assert not missing.exists()
+
+
+def test_install_cli_update_refreshes_existing_launcher(tmp_path: Path) -> None:
+    repo_copy = _copy_repo_with_spaces(tmp_path)
+    bin_dir = tmp_path / "cli update bin"
+    data_dir = tmp_path / "cli update data"
+    workspace = tmp_path / "cli update workspace"
+    workspace.mkdir()
+    other = tmp_path / "new workspace"
+    other.mkdir()
+    env = _clean_env(tmp_path)
+    script = repo_copy / "scripts" / "install_bridge.sh"
+    installed = subprocess.run(
+        [
+            str(script),
+            "install",
+            "--bin-dir",
+            str(bin_dir),
+            "--data-dir",
+            str(data_dir),
+            "--workspace",
+            str(workspace),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert installed.returncode == 0, installed.stderr
+    audit = data_dir / "audit.jsonl"
+    audit.write_text('{"keep":true}\n', encoding="utf-8")
+    audit_hash = _sha256(audit)
+    updated = subprocess.run(
+        [
+            str(script),
+            "update",
+            "--bin-dir",
+            str(bin_dir),
+            "--data-dir",
+            str(data_dir),
+            "--workspace",
+            str(other),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert updated.returncode == 0, updated.stderr
+    payload = json.loads(updated.stdout)
+    assert payload["status"] == "updated"
+    assert payload["workspace"] == str(other.resolve())
+    assert _sha256(audit) == audit_hash
+    assert str(other.resolve()) in Path(payload["launcher"]).read_text(encoding="utf-8")
+
+    failed = subprocess.run(
+        [str(script), "update", "--data-dir", str(tmp_path / "missing update data")],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert failed.returncode == 1
+    assert "no existing per-user install" in failed.stderr
 
 
 def test_install_function_with_legacy_data_installs_and_migrates(

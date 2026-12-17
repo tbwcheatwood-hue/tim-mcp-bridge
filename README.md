@@ -85,7 +85,15 @@ tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.tx
 
 # prove it actually speaks MCP and the tools return live data
 ./scripts/mcp_probe.py
+
+# optional: stable per-user launcher for MCP clients
+./scripts/install_bridge.sh install --workspace /path/to/workspace
+./scripts/install_bridge.sh update
 ```
+
+The per-user installer writes `~/.local/bin/tim-mcp-bridge` and keeps state in
+`~/.local/share/tim-mcp-bridge`. Use the installed launcher in client configs;
+the repo launcher remains available for development and probes.
 
 `mcp_probe.py` is the point of the whole exercise: it spawns the bridge exactly as a client does, runs the JSON-RPC handshake, lists the tools and calls the read-only ones. Expected tail:
 
@@ -133,17 +141,38 @@ The workspace root is whatever `BRIDGE_WORKSPACE` points at. Paths are always wo
 | `ide_read_output` | `run_id` | a stored run result or a started server's log |
 | `service_status` | `service_id` | one loopback HTTP service probe |
 | `lm_studio_models` | — | models served on `127.0.0.1:1234`, if any |
+| `ide_search_text` | `query`, `path?`, `include?`, `max_results?`, `context?`, `case_sensitive?`, `regex?` | bounded workspace text/regex search with line numbers |
+| `ide_symbols` | `query?`, `path?`, `language?`, `max_results?` | symbols from Python AST, regex extraction or optional LSP |
+| `ide_diagnostics` | `path`, `language?` | optional LSP diagnostics or static syntax checks |
+| `ide_patch_preview` | `changes` | multi-file patch diff, hashes and write-scope preview |
+| `bridge_registry_list` | — | native and imported tools with schemas, permissions and health |
+| `bridge_registry_inspect` | `name` | one tool record |
+| `bridge_import_discover` | `server_id?` | discover operator-approved MCP import servers without registering |
+| `bridge_registry_refresh` | — | reload import config and refresh imported tools |
+| `build_plan` | `project?`, `operation`, `variant?` | validated command, working directory and availability |
+| `build_adapters` | `project?` | language adapters, toolchain probes and discovered tasks |
+
+`bridge_health` and `bridge_capabilities` also report SDK compatibility details.
+The server exposes an MCP prompt named `workflow_guide`; see
+[`docs/WORKFLOW_GUIDE.md`](docs/WORKFLOW_GUIDE.md) for the compact
+inspect → search → plan → edit → run → verify workflow.
 
 ### Approval-gated — `approve=true` **and** writes enabled
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
 | `ide_write_file` | `path`, `content`, `approve` | create/overwrite, allowlisted projects only |
-| `ide_run_task` | `project?`, `task`, `approve`, `timeout_seconds?` | run a *discovered* task, capture exit code |
-| `ide_start_server` | `project?`, `task`, `approve`, `port?` | start a task detached, log to `data/servers/` |
+| `ide_run_task` | `project?`, `task`, `approve`, `timeout_seconds?` | run a *discovered* task in a sandbox, capture exit code |
+| `ide_start_server` | `project?`, `task`, `approve`, `port?` | start a sandboxed task detached, log to `data/servers/` |
 | `ide_stop_server` | `pid`, `approve` | stop a server this bridge started |
+| `ide_patch_apply` | `patch_id`, `approve` | apply a previewed patch atomically after stale checks |
+| `ide_patch_undo` | `patch_id`, `approve` | undo a bridge-owned patch if files are unchanged |
+| `build_run` | `project?`, `operation`, `approve`, `timeout_seconds?`, `workflow_id?`, `budget_seconds?`, `max_runs?`, `variant?`, `run_id?` | run an adapter task in a sandbox with bounded output, diagnostics and artifacts |
+| `build_cancel` | `run_id`, `approve` | cancel an active build run and clean up its process group |
+| `build_preview_start` | `project?`, `port?`, `approve` | serve built output or project root on loopback only |
+| `build_preview_stop` | `preview_id`, `approve` | stop a preview server |
 
-`ide_run_task` does not take a command line. It takes the name of a task that was *discovered* in the project, so arbitrary shell execution is not an MCP tool. There is no shell: argv is built by the bridge and passed to `subprocess` without `shell=True`.
+`ide_run_task` does not take a command line. It takes the name of a task that was *discovered* in the project, so arbitrary shell execution is not an MCP tool. There is no shell: argv is built by the bridge and passed to `subprocess` without `shell=True`. Builds, tasks, LSP servers and approved MCP imports run under bubblewrap where bubblewrap is available; imported MCP servers and LSP servers have no network unless configured.
 
 ## Configuration
 
@@ -154,11 +183,21 @@ Policy is environment, not a config file the model can edit.
 | `BRIDGE_READ_ONLY` | `true` | blocks every write/execute tool |
 | `BRIDGE_KILL_SWITCH` | `false` | refuses every tool except `bridge_health` |
 | `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | comma-separated top-level projects writes may touch |
+| `BRIDGE_ALLOWED_OPERATIONS` | empty | named build operations allowed in coding mode |
 | `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see |
 | `BRIDGE_IDE_URL` | `http://127.0.0.1:8787` | IDE backend probed by `ide_status` |
 | `BRIDGE_DATA_DIR` | `<workspace>/data` | where the audit and run ledgers are written |
+| `BRIDGE_MCP_IMPORTS_CONFIG` | unset | operator-approved imported MCP server config |
+| `BRIDGE_ADAPTERS_FILE` | unset | optional declarative adapter recipes |
+| `BRIDGE_LSP_SERVERS` | unset | optional language-server command map |
 
-Clients are configured to spawn `scripts/run_bridge.sh`, which sets `PYTHONPATH` and the policy defaults. Keep it that way: Gemini CLI blocks dangerous environment overrides such as `PYTHONPATH` inside its own settings file, so putting them in the launcher is what makes the integration work at all.
+Clients should spawn the per-user launcher at `~/.local/bin/tim-mcp-bridge`
+(after `scripts/install_bridge.sh install`). It calls the checkout's
+`scripts/run_bridge.sh`, which sets `PYTHONPATH` and the policy defaults. Keep
+it that way: Gemini CLI blocks dangerous environment overrides such as
+`PYTHONPATH` inside its own settings file, so putting them in the launcher is
+what makes the integration work at all. For development, the repo
+`scripts/run_bridge.sh` works the same way.
 
 ## Client setup
 
@@ -170,7 +209,7 @@ Add the server to `~/.gemini/settings.json` (back it up first):
 {
   "mcpServers": {
     "tim-bridge": {
-      "command": "/absolute/path/to/tim-mcp-bridge/scripts/run_bridge.sh",
+      "command": "/absolute/path/to/.local/bin/tim-mcp-bridge",
       "args": [],
       "env": {
         "BRIDGE_WORKSPACE": "/absolute/path/to/workspace",
@@ -200,7 +239,7 @@ Freebuff reads `~/.agents/mcp.json` (shared by Desktop and CLI, project `.agents
   "mcpServers": {
     "tim-bridge": {
       "type": "stdio",
-      "command": "/absolute/path/to/tim-mcp-bridge/scripts/run_bridge.sh",
+      "command": "/absolute/path/to/.local/bin/tim-mcp-bridge",
       "args": [],
       "env": { "BRIDGE_READ_ONLY": "true", "BRIDGE_WRITE_ALLOW": "mcp-integration-test" }
     }
@@ -216,7 +255,7 @@ Desktop keeps its own approvals separately in `~/.freebuff/mcp.json`. That file 
 ./scripts/mcp_doctor.sh
 ```
 
-Checks the launcher, the real MCP handshake, the write policy in both client configs, the IDE service and its bind address, Gemini's server list, and Freebuff's config. Exit code `0` means healthy.
+Checks the launcher, the installed per-user launcher and its no-write doctor, the real MCP handshake, the write policy in both client configs, the IDE service and its bind address, Gemini's server list, and Freebuff's config. If Gemini marks the current folder untrusted, the doctor reports that as information instead of failing. Exit code `0` means healthy.
 
 ## Write access is off by default
 
@@ -247,6 +286,8 @@ Defences worth naming explicitly:
 
 - **Symlinks are resolved** before the containment check, so a link inside the workspace pointing outside cannot be used to escape it.
 - **Task iteration** comes from parsing `package.json`, `Makefile`, `pyproject.toml` and `scripts/*.sh` — never from model input.
+- **Project code runs under bubblewrap** for tasks, builds, LSP servers, imported MCP servers and detached dev servers. Filesystems are read-only except approved write scope, `HOME` and `TMPDIR` use private scratch space, and host secrets are filtered. Imported MCP servers and LSP servers are network-disabled by default; `ide_start_server` keeps host network so a dev server can listen on loopback and is bounded by a lifetime limit.
+- **Imported tools obey operator policy** and are refreshed into the MCP surface after `bridge_registry_refresh`. Preview and artifact reports refuse `.env`, VCS files and escaping symlinks.
 - **Child processes get a minimal environment**, and server processes are only ever signalled if this bridge started them.
 - **Sizes are capped** (256 KiB read, 1 MiB write, 20 000 chars of output, 300 s task timeout) so a single call cannot exhaust the context window.
 
@@ -257,8 +298,8 @@ tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # bridge
 .venv/bin/python -m pytest tests/ide_server -q                       # IDE backend
 ```
 
-- **14 bridge contract tests** — real files, real subprocesses: traversal and secret denial, approval and read-only refusals, write-scope enforcement, a real `pytest` run through `ide_run_task`, kill-switch behaviour, and audit-ledger content.
-- **65 IDE backend tests** — path scoping, the action gate, API integration, memory, and a live MCP call test.
+- **150 bridge tests** (3 conditional skips when Go/JVM/.NET toolchains are absent) — real files, real subprocesses, real MCP stdio, sandbox checks, imported-tool policy, warm LSP pooling, adapter fixtures, security and concurrency tests.
+- **69 IDE backend tests** — path scoping, the action gate, API integration, memory, and a live MCP call test.
 
 Both suites run on the standard library plus what the two requirement files declare. No mocks stand in for hardware or for the MCP transport.
 
@@ -276,13 +317,15 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 ├── tests/ide_server/          # IDE backend tests
 ├── tim_lab_mcp_ide.html       # the single-page IDE UI
 ├── scripts/
-│   ├── run_bridge.sh          # launcher every client spawns
+│   ├── run_bridge.sh          # repo launcher used by probes and the installer
+│   ├── install_bridge.sh      # per-user install/update/status/rollback
 │   ├── run_ide.sh             # IDE backend launcher
 │   ├── mcp_probe.py           # real MCP handshake + real tool calls
 │   ├── mcp_doctor.sh          # one-command health check
 │   ├── mcp_write_toggle.sh    # controlled write access (off by default)
 │   └── gemini-bridge          # Gemini with the bridge and a working model
-├── docs/images/               # screenshots and the architecture diagram
+├── docs/WORKFLOW_GUIDE.md     # compact inspect → search → plan → run guide
+├── docs/                      # security, install, adapter, editing and build docs
 ├── START_HERE.md              # operator guide: open, start, check, reconnect
 ├── GEMINI_STARTUP_PROMPT.md   # paste into Gemini at session start
 ├── FREEBUFF_MAINTENANCE_PROMPT.md
@@ -297,4 +340,7 @@ Being precise about what this does **not** do:
 - **Free tier quota is per model.** During development, `gemini-3.8-flash` and `gemini-3.1-pro` were exhausted (`429 … limit: 0`) while `gemini-3-flash-preview` still answered. `scripts/gemini-bridge` pins a model for exactly this reason; the quota itself is Google's to change.
 - **The IDE page loads Tailwind and Google Fonts from CDNs.** The backend and the MCP path are entirely local, but the UI is not offline-capable.
 - **Write access is implemented and tested but deliberately left off.** `enable --i-authorize` is the only thing that changes that.
+- **Imported MCP servers are trusted operator code.** The bridge sandboxes them, filters secrets and limits writes to approved scope, but it does not audit their source. Configure only servers you trust; network access is off unless the config sets `network: true`.
+- **The legacy dev server shares the host network.** `ide_start_server` isolates files and secrets under bubblewrap, but it keeps host network so a dev server can listen on loopback. Prefer `build_preview_start` for static previews and `build_run` for checks.
+- **The MCP SDK range is pinned to tested 2.3.x.** The bridge uses a small compatibility adapter for dynamic imported tools; see `tim-mcp-bridge/src/bridge/sdk_compat.py`.
 - The IDE backend's Gemini chat panel is optional and separate from the MCP path; this repository's focus is the bridge, not the chat UI.

@@ -570,6 +570,69 @@ def install_launcher(
     return report
 
 
+def update_launcher(
+    *,
+    repo_root: Path | None = None,
+    bin_dir: Path | None = None,
+    data_dir: Path | None = None,
+    workspace: Path | None = None,
+    launcher_name: str | None = None,
+) -> dict[str, Any]:
+    """Refresh an existing per-user launcher and metadata without touching state."""
+    data = Path(data_dir).expanduser() if data_dir is not None else default_data_dir()
+    state = _load_state(data) if data.is_dir() else _default_state()
+    existing = state.get("install")
+    if not isinstance(existing, dict) or not isinstance(existing.get("launcher"), str):
+        raise InstallError(
+            f"no existing per-user install metadata in {data}; run install first"
+        )
+    old_launcher = Path(str(existing["launcher"])).expanduser()
+    bins = (
+        Path(bin_dir).expanduser()
+        if bin_dir is not None
+        else Path(str(existing.get("bin_dir") or old_launcher.parent)).expanduser()
+    )
+    name = launcher_name or old_launcher.name or DEFAULT_LAUNCHER_NAME
+    if workspace is not None:
+        ws: Path | None = Path(workspace).expanduser().resolve()
+        if not ws.is_dir():
+            raise InstallError(f"workspace directory not found: {ws}")
+    else:
+        old_ws = existing.get("workspace")
+        ws = Path(str(old_ws)).expanduser().resolve() if old_ws else None
+        if ws is not None and not ws.is_dir():
+            raise InstallError(
+                f"existing workspace directory not found: {ws}; pass --workspace to update"
+            )
+    report = install_launcher(
+        repo_root=repo_root,
+        bin_dir=bins,
+        data_dir=data,
+        workspace=ws,
+        launcher_name=name,
+    )
+    updated = _load_state(data)
+    install_info = updated.get("install")
+    if not isinstance(install_info, dict):
+        raise InstallError("install metadata was not written")
+    install_info["installed_at"] = existing.get("installed_at") or install_info.get("installed_at")
+    install_info["updated_at"] = datetime.now(UTC).isoformat()
+    install_info["previous_repo_root"] = existing.get("repo_root")
+    updated["install"] = install_info
+    _write_state(data, updated)
+    result = dict(report)
+    result.update(
+        {
+            "updated": True,
+            "status": "updated",
+            "installed_at": install_info["installed_at"],
+            "updated_at": install_info["updated_at"],
+            "previous_repo_root": existing.get("repo_root"),
+        }
+    )
+    return result
+
+
 def state_status(data_dir: Path | None = None) -> dict[str, Any]:
     """Return a non-mutating report of the per-user install and migration state."""
     data = Path(data_dir).expanduser() if data_dir else default_data_dir()
@@ -617,6 +680,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional v0.1.0 data directory to copy into the new data directory",
     )
 
+    upd = sub.add_parser("update", help="Refresh an existing per-user launcher")
+    upd.add_argument("--repo-root", type=Path, default=None, help="Bridge repository root")
+    upd.add_argument("--bin-dir", type=Path, default=None, help="Directory for the launcher")
+    upd.add_argument("--data-dir", type=Path, default=None, help="Per-user data directory")
+    upd.add_argument("--workspace", type=Path, default=None, help="Default workspace root")
+    upd.add_argument("--launcher-name", default=None)
+
     mig = sub.add_parser("migrate", help="Copy v0.1.0 state into the per-user data directory")
     mig.add_argument("--legacy-data", type=Path, required=True)
     mig.add_argument("--data-dir", type=Path, default=None)
@@ -642,6 +712,14 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace,
                 launcher_name=args.launcher_name,
                 legacy_data=args.legacy_data,
+            )
+        elif args.command == "update":
+            report = update_launcher(
+                repo_root=args.repo_root,
+                bin_dir=args.bin_dir,
+                data_dir=args.data_dir,
+                workspace=args.workspace,
+                launcher_name=args.launcher_name,
             )
         elif args.command == "migrate":
             target = args.data_dir if args.data_dir is not None else default_data_dir()

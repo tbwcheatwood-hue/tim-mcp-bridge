@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from bridge.install import install_launcher  # noqa: E402
 from bridge.workspace import Workspace  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -190,6 +191,59 @@ def test_doctor_reports_missing_workspace_and_bad_state_without_side_effects(
     assert invalid_checks["state_paths"]["ok"] is False
     assert blocker.read_bytes() == before
     assert not (blocker / "data").exists()
+
+
+def test_doctor_verifies_installed_launcher_without_writing_state(tmp_path: Path) -> None:
+    workspace = tmp_path / "installed ws"
+    workspace.mkdir()
+    bin_dir = tmp_path / "installed bin"
+    data_dir = tmp_path / "installed data"
+    install = install_launcher(
+        repo_root=REPO_ROOT,
+        bin_dir=bin_dir,
+        data_dir=data_dir,
+        workspace=workspace,
+    )
+    installed_launcher = Path(install["launcher"])
+    before_files = sorted(p.name for p in data_dir.iterdir())
+    result = _run(
+        LAUNCHER,
+        "--doctor",
+        cwd=tmp_path,
+        env_overrides={
+            "BRIDGE_WORKSPACE": str(workspace),
+            "BRIDGE_DATA_DIR": str(data_dir),
+            "BRIDGE_INSTALLED_LAUNCHER": "",
+        },
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    report = json.loads(result.stdout)
+    assert report["writes_performed"] is False
+    checks = {item["name"]: item for item in report["checks"]}
+    assert checks["installed_launcher"]["ok"] is True
+    assert report["installed_launcher"]["path"] == str(installed_launcher)
+    assert report["installed_launcher"]["doctor_ok"] is True
+    assert sorted(p.name for p in data_dir.iterdir()) == before_files
+    assert not (data_dir / "bridge_audit.jsonl").exists()
+    assert not (data_dir / "memory.db").exists()
+
+    missing = tmp_path / "missing installed launcher"
+    failed = _run(
+        LAUNCHER,
+        "--doctor",
+        "--installed-launcher",
+        str(missing),
+        cwd=tmp_path,
+        env_overrides={
+            "BRIDGE_WORKSPACE": str(workspace),
+            "BRIDGE_DATA_DIR": str(data_dir),
+        },
+    )
+    assert failed.returncode == 1
+    failed_report = json.loads(failed.stdout)
+    failed_checks = {item["name"]: item for item in failed_report["checks"]}
+    assert failed_checks["installed_launcher"]["ok"] is False
+    assert not missing.exists()
 
 
 def test_workspace_read_only_default_is_unchanged(tmp_path: Path) -> None:

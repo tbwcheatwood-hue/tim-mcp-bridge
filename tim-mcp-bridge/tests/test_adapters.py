@@ -22,6 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from bridge.adapters import AdapterRegistry, catalog, detect_projects, tasks  # noqa: E402
 from bridge.contracts import BuildTask, Operation, VerificationStatus  # noqa: E402
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "toolkit"
+
+
+def _copy_fixture(tmp_path: Path, name: str) -> tuple[Path, Path]:
+    workspace = tmp_path / "ws"
+    project = workspace / name
+    shutil.copytree(FIXTURES / name, project)
+    return workspace, project
+
 
 def _run_task(project_dir: Path, task: BuildTask, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     run_env = dict(os.environ)
@@ -277,7 +286,144 @@ def test_dart_adapter_real_compile_and_flutter_unverified(tmp_path: Path) -> Non
     entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "dart")
     assert entry["status"] == VerificationStatus.VERIFIED.value
     assert entry["verification"]["dart"] == "verified"
-    assert entry["verification"]["flutter"] == "implemented_unverified"
+    if shutil.which("flutter"):
+        assert entry["verification"]["flutter"] == "verified"
+    else:
+        assert entry["verification"]["flutter"] == "missing_toolchain"
+
+
+def test_flutter_fixture_real_widget_test_analysis_and_format(tmp_path: Path) -> None:
+    workspace, app = _copy_fixture(tmp_path, "flutter_app")
+    registry = AdapterRegistry(workspace)
+    projects = {project.path: project for project in registry.detect_projects()}
+    assert "flutter_app" in projects
+    assert "dart" in projects["flutter_app"].adapters
+    assert "flutter" in projects["flutter_app"].ecosystems
+    by_op = {task.operation: task for task in registry.tasks(project="flutter_app")}
+    assert {"lint", "format_check", "test", "build", "package"} <= set(by_op)
+    assert by_op["test"].argv == ("flutter", "test")
+    assert by_op["test"].downloads is True  # source fixture has no .dart_tool cache
+    assert registry.validate_task(by_op["test"]) == []
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "dart")
+    if not (shutil.which("flutter") and shutil.which("dart")):
+        assert entry["verification"]["flutter"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert not any(task.available for task in by_op.values() if task.operation in {"lint", "test", "build", "package"})
+        pytest.skip("flutter/dart not installed")
+
+    test_result = _run_task(app, by_op["test"])
+    assert test_result.returncode == 0, test_result.stdout + test_result.stderr
+    assert "All tests passed" in test_result.stdout
+    analyze_result = _run_task(app, by_op["lint"])
+    assert analyze_result.returncode == 0, analyze_result.stdout + analyze_result.stderr
+    format_result = _run_task(app, by_op["format_check"])
+    assert format_result.returncode == 0, format_result.stdout + format_result.stderr
+    assert entry["status"] == VerificationStatus.VERIFIED.value
+    assert entry["verification"]["flutter"] == "verified"
+
+
+def test_go_fixture_discovery_and_real_build_when_go_present(tmp_path: Path) -> None:
+    workspace, app = _copy_fixture(tmp_path, "go_app")
+    registry = AdapterRegistry(workspace)
+    projects = {project.path: project for project in registry.detect_projects()}
+    assert "go_app" in projects and "go" in projects["go_app"].adapters
+    by_op = {task.operation: task for task in registry.tasks(project="go_app")}
+    assert {"lint", "format_check", "test", "build", "package"} <= set(by_op)
+    assert by_op["test"].argv == ("go", "test", "./...")
+    assert by_op["package"].artifacts == ("dist/*",)
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "go")
+    if not (shutil.which("go") and shutil.which("gofmt")):
+        assert entry["status"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert entry["verification"]["go"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert all(not task.available for task in by_op.values())
+        errors = registry.validate_task(by_op["test"])
+        assert errors and all("toolchain missing" in error for error in errors)
+        pytest.skip("go/gofmt not installed")
+
+    assert registry.validate_task(by_op["test"]) == []
+    test_result = _run_task(app, by_op["test"])
+    assert test_result.returncode == 0, test_result.stdout + test_result.stderr
+    package_result = _run_task(app, by_op["package"])
+    assert package_result.returncode == 0, package_result.stdout + package_result.stderr
+    artifact = app / "dist" / "app"
+    assert artifact.is_file()
+    run_art = subprocess.run([str(artifact)], text=True, capture_output=True, timeout=30, check=False)
+    assert run_art.returncode == 0 and "go fixture ok" in run_art.stdout
+
+
+def test_jvm_fixture_discovery_and_real_maven_build_when_present(tmp_path: Path) -> None:
+    workspace, app = _copy_fixture(tmp_path, "jvm_app")
+    registry = AdapterRegistry(workspace)
+    projects = {project.path: project for project in registry.detect_projects()}
+    assert "jvm_app" in projects and "jvm" in projects["jvm_app"].adapters
+    by_op = {task.operation: task for task in registry.tasks(project="jvm_app")}
+    assert {"test", "build", "package"} <= set(by_op)
+    assert by_op["build"].source == "pom.xml"
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "jvm")
+    if not (shutil.which("java") and shutil.which("javac") and shutil.which("mvn")):
+        assert entry["status"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert entry["verification"]["java"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert all(not task.available for task in by_op.values())
+        errors = registry.validate_task(by_op["build"])
+        assert errors and all("toolchain missing" in error for error in errors)
+        pytest.skip("java/javac/mvn not installed")
+
+    assert registry.validate_task(by_op["build"]) == []
+    test_result = _run_task(app, by_op["test"], env={"MAVEN_OPTS": "-Dmaven.repo.local=" + str(tmp_path / "m2")})
+    assert test_result.returncode == 0, test_result.stdout + test_result.stderr
+    package_result = _run_task(app, by_op["package"], env={"MAVEN_OPTS": "-Dmaven.repo.local=" + str(tmp_path / "m2")})
+    assert package_result.returncode == 0, package_result.stdout + package_result.stderr
+    assert list((app / "target").glob("*.jar"))
+
+
+def test_dotnet_fixture_discovery_and_real_build_when_present(tmp_path: Path) -> None:
+    workspace, app = _copy_fixture(tmp_path, "dotnet_app")
+    registry = AdapterRegistry(workspace)
+    projects = {project.path: project for project in registry.detect_projects()}
+    assert "dotnet_app" in projects and "dotnet" in projects["dotnet_app"].adapters
+    by_op = {task.operation: task for task in registry.tasks(project="dotnet_app")}
+    assert {"test", "build", "package", "lint", "format_check"} <= set(by_op)
+    assert by_op["build"].setup_argv == ("dotnet", "restore")
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "dotnet")
+    if not shutil.which("dotnet"):
+        assert entry["status"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert entry["verification"]["csharp"] == VerificationStatus.MISSING_TOOLCHAIN.value
+        assert all(not task.available for task in by_op.values())
+        errors = registry.validate_task(by_op["build"])
+        assert errors and all("toolchain missing" in error for error in errors)
+        pytest.skip("dotnet not installed")
+
+    assert registry.validate_task(by_op["build"]) == []
+    build_result = _run_task(app, by_op["build"])
+    assert build_result.returncode == 0, build_result.stdout + build_result.stderr
+    assert list(app.glob("**/bin/Release/**/*"))
+
+
+def test_declarative_fixture_recipe_runs_real_tasks_without_becoming_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, app = _copy_fixture(tmp_path, "recipe_app")
+    monkeypatch.setenv("BRIDGE_ADAPTERS_FILE", str(app / "adapters.json"))
+    registry = AdapterRegistry(workspace)
+    projects = {project.path: project for project in registry.detect_projects()}
+    assert "recipe_app" in projects and "recipe_lang" in projects["recipe_app"].adapters
+    by_op = {task.operation: task for task in registry.tasks(project="recipe_app")}
+    assert set(by_op) == {"test", "build"}
+    assert all(task.available for task in by_op.values())
+    assert all(registry.validate_task(task) == [] for task in by_op.values())
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "recipe_lang")
+    assert entry["source"] == "custom"
+    assert entry["status"] == VerificationStatus.IMPLEMENTED_UNVERIFIED.value
+    assert entry["verification"] == {"recipe_lang": VerificationStatus.IMPLEMENTED_UNVERIFIED.value}
+
+    test_result = _run_task(app, by_op["test"])
+    assert test_result.returncode == 0, test_result.stdout + test_result.stderr
+    assert "recipe test ok" in test_result.stdout
+    build_result = _run_task(app, by_op["build"])
+    assert build_result.returncode == 0, build_result.stdout + build_result.stderr
+    assert (app / "dist" / "out.txt").read_text(encoding="utf-8") == "built"
+    after = next(item for item in registry.catalog()["adapters"] if item["id"] == "recipe_lang")
+    assert after["status"] == VerificationStatus.IMPLEMENTED_UNVERIFIED.value
+    assert after["verification"] == {"recipe_lang": VerificationStatus.IMPLEMENTED_UNVERIFIED.value}
 
 
 def test_bash_and_php_syntax_checks_run(tmp_path: Path) -> None:

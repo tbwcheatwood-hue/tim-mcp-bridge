@@ -39,10 +39,11 @@ Most clients use an `mcpServers` map. Use only the fields your client supports:
 
 For the per-user install use `~/.local/bin/tim-mcp-bridge` as `command`; its
 default data directory is `${XDG_DATA_HOME:-~/.local/share}/tim-mcp-bridge`.
-Do not put `PYTHONPATH` or bridge internals in the client config: the launcher
-sets its own `PYTHONPATH` and default policy. Do not change any live client
-configuration as part of testing; point a disposable client at a temp
-workspace and temp state instead.
+Refresh an existing per-user launcher after updating the checkout with
+`scripts/install_bridge.sh update`. Do not put `PYTHONPATH` or bridge internals
+in the client config: the launcher sets its own `PYTHONPATH` and default policy.
+Do not change any live client configuration as part of testing; point a
+disposable client at a temp workspace and temp state instead.
 
 ## Policy variables
 
@@ -85,8 +86,10 @@ BRIDGE_DATA_DIR=/tmp/bridge-task-state \
 
 The doctor verifies the launcher, Python version, MCP SDK, workspace and state
 path parents, prints one JSON report to stdout and exits `0` only when every
-check passes. It never writes state. The per-user launcher supports the same
-flag.
+check passes. It never writes state. If per-user install metadata exists in the
+state directory, or `--installed-launcher` is passed, it also checks that the
+installed launcher exists, is executable and passes a no-write `--doctor`
+check. The per-user launcher supports the same flag.
 
 ## Real stdio smoke check with disposable state
 

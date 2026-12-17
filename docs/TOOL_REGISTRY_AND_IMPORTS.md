@@ -46,6 +46,7 @@ permissions; permissions come only from this operator file.
         "search_docs": "optional-sha256-hex"
       },
       "timeout_seconds": 10,
+      "network": false,
       "env": {
         "DOCS_ROOT": "docs"
       }
@@ -71,12 +72,24 @@ Rules:
   restarts the bridge after review).
 - `timeout_seconds` applies to each JSON-RPC step and tool call (0.2 to 120
   seconds; default 10).
+- `network` (or `allow_network`) is an optional boolean, default `false`.
+  Imported server processes run under bubblewrap. With `network: false` they
+  have no host network namespace. With `network: true` they may use the host
+  network; this is explicit because some operator-approved servers need it.
+  Other filesystem and environment isolation stays in place.
 - `env` adds explicit non-secret variables. Host secrets are never inherited.
   Variables matching `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASS`, `AUTH`,
   `COOKIE` or `CREDENTIAL`, `HOME`, and reserved `BRIDGE_*` names are dropped
   and reported by name only. The safe environment consists of `PATH`, `LANG`,
   `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR`, plus `BRIDGE_WORKSPACE`,
-  `BRIDGE_READ_ONLY` and `BRIDGE_MODE=import`.
+  `BRIDGE_READ_ONLY` and `BRIDGE_MODE=import`. The sandbox supplies a private
+  `HOME` and `TMPDIR` under `/bridge-scratch`.
+- Imported server commands run inside bubblewrap with the workspace mounted
+  read-only for discovery and `read` tool calls. `write`/`execute` calls mount
+  only the allowed `BRIDGE_WRITE_ALLOW` project paths read-write. The server
+  script directory outside the workspace is mounted read-only so the approved
+  command can start; host `HOME` secrets stay hidden. The sandbox fails closed
+  when bubblewrap is unavailable.
 
 If the file is missing, malformed, or lacks a `servers` object, no imports are
 loaded and native tools keep working. A missing file reports as unconfigured.
@@ -117,9 +130,12 @@ Imported tools pass through the same rules as native tools:
 
 - `read` tools work in read-only mode and must keep path arguments inside the
   workspace root, away from protected files such as `.env`, `.git` and keys.
+  Their server subprocess sees a read-only workspace and a private scratch
+  `HOME`/`TMPDIR`.
 - `write` / `execute` tools require `BRIDGE_READ_ONLY=false`, `approve=true`,
   and (when they carry path arguments) the same `BRIDGE_WRITE_ALLOW` project
-  scope as native writes. In read-only mode they fail with `READ_ONLY` even if
+  scope as native writes. Their sandbox mounts only those approved project
+  paths read-write. In read-only mode they fail with `READ_ONLY` even if
   `approve=true` or the remote description claims no approval is needed.
 - The bridge-level `approve` flag is stripped before arguments are forwarded
   to the imported server.

@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from bridge.workspace import MAX_OUTPUT_CHARS, Workspace  # noqa: E402
+from bridge.workspace import BridgeError, MAX_OUTPUT_CHARS, Workspace  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -207,6 +207,91 @@ def test_audit_failure_exposes_degraded_health_without_secrets(root: Path) -> No
     serialized = json.dumps(health)
     assert str(root) not in serialized
     assert "sk-" not in serialized
+
+
+def _wait_for_file(path: Path, timeout: float = 5.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file():
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        time.sleep(0.05)
+    raise AssertionError(f"timed-out waiting for {path}")
+
+
+def _wait_dead(pid: int, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail(f"process {pid} is still alive")
+
+
+def test_start_server_runs_in_sandbox_with_bounded_lifetime(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = root / "app"
+    (app / "Makefile").write_text(
+        f"PY := {sys.executable}\nserve:\n\t@$(PY) serve.py\n",
+        encoding="utf-8",
+    )
+    (app / "serve.py").write_text(
+        "import os, socket, time\n"
+        "from pathlib import Path\n"
+        "Path('server.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "s = socket.socket()\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(1)\n"
+        "print('port', s.getsockname()[1], flush=True)\n"
+        "try:\n"
+        "    Path('../readme.md').write_text('bad', encoding='utf-8')\n"
+        "    Path('write_result.txt').write_text('open', encoding='utf-8')\n"
+        "except OSError as exc:\n"
+        "    Path('write_result.txt').write_text('blocked:' + type(exc).__name__, encoding='utf-8')\n"
+        "while True:\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    ws = make_workspace(root)
+    with pytest.raises(BridgeError) as bad_port:
+        ws.start_server(project="app", task="make:serve", approve=True, port=70000)
+    assert bad_port.value.code == "INVALID_ARGUMENT"
+    started = ws.start_server(project="app", task="make:serve", approve=True, port=43210)
+    pid = int(started["pid"])
+    try:
+        assert started["status"] == "started", started
+        assert started["sandbox"] == {"backend": "bwrap", "isolated": True, "network": "host"}
+        assert started["port"] == 43210
+        child_pid = int(_wait_for_file(app / "server.pid"))
+        result = _wait_for_file(app / "write_result.txt")
+        assert result.startswith("blocked:")
+        assert (root / "readme.md").read_text(encoding="utf-8") == "# ws\n"
+        stopped = ws.stop_server(pid=pid, approve=True)
+        assert stopped["status"] == "stopped"
+        _wait_dead(pid)
+        _wait_dead(child_pid)
+    finally:
+        if ws._read_servers():
+            try:
+                ws.stop_server(pid=pid, approve=True)
+            except BridgeError:
+                pass
+    # Bounded lifetime: the timer stops a server left running.
+    monkeypatch.setenv("BRIDGE_SERVER_MAX_SECONDS", "1")
+    (app / "server.pid").unlink(missing_ok=True)
+    second = ws.start_server(project="app", task="make:serve", approve=True, port=43211)
+    second_pid = int(second["pid"])
+    child_pid = int(_wait_for_file(app / "server.pid"))
+    _wait_dead(second_pid, timeout=6.0)
+    _wait_dead(child_pid, timeout=6.0)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and ws._read_servers():
+        time.sleep(0.05)
+    assert ws._read_servers() == []
 
 
 def _payload(result: object) -> dict[str, object]:

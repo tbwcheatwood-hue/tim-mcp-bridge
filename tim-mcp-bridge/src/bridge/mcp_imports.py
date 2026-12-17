@@ -23,6 +23,7 @@ from typing import Any
 
 from .contracts import HealthStatus, Permission
 from .registry import ToolRegistry
+from .sandbox import SandboxCommand, SandboxError, prepare_command
 from .workspace import BridgeError, VERSION, Workspace
 
 _SAFE_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR")
@@ -129,11 +130,13 @@ class _StdioMCPClient:
         cwd: Path,
         env: dict[str, str],
         timeout: float,
+        sandbox: SandboxCommand | None = None,
     ) -> None:
         self.command = command
         self.cwd = cwd
         self.env = env
         self.timeout = timeout
+        self._sandbox = sandbox
         self.proc: subprocess.Popen[bytes] | None = None
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stdout_thread: threading.Thread | None = None
@@ -266,6 +269,9 @@ class _StdioMCPClient:
                     except OSError:
                         pass
         self.proc = None
+        if self._sandbox is not None:
+            self._sandbox.cleanup()
+            self._sandbox = None
 
     # -- protocol ------------------------------------------------------------
     def _send(self, message: dict[str, Any]) -> None:
@@ -494,6 +500,7 @@ def _load_config(ws: Workspace, explicit: Path | None = None) -> dict[str, Any]:
             "timeout_seconds": _DEFAULT_TIMEOUT,
             "env": {},
             "env_dropped": [],
+            "network": False,
         }
         if not isinstance(raw, dict):
             entry["error"] = "server entry must be an object"
@@ -571,6 +578,11 @@ def _load_config(ws: Workspace, explicit: Path | None = None) -> dict[str, Any]:
                 problems.append("timeout_seconds must be between 0.2 and 120")
             else:
                 entry["timeout_seconds"] = timeout_value
+        network_raw = raw.get("network", raw.get("allow_network", False))
+        if not isinstance(network_raw, bool):
+            problems.append("network must be a boolean")
+        else:
+            entry["network"] = network_raw
         env_raw = raw.get("env")
         if env_raw is not None and not isinstance(env_raw, dict):
             problems.append("env must be an object")
@@ -614,7 +626,69 @@ def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
         "env_keys": sorted((entry.get("env") or {}).keys()),
         "env_dropped": list(entry.get("env_dropped") or []),
         "timeout_seconds": entry["timeout_seconds"],
+        "network": bool(entry.get("network", False)),
     }
+
+
+def _import_extra_ro_paths(entry: dict[str, Any], ws: Workspace) -> list[Path]:
+    """Read-only mounts needed by an operator-approved server command.
+
+    The workspace is already mounted read-only, and system/toolchain roots are
+    mounted by the sandbox. A server script outside those roots (for example
+    in a temporary test directory) needs its own directory visible read-only.
+    """
+    paths: list[Path] = []
+    cwd = Path(entry["cwd"])
+    for part in entry.get("command") or []:
+        if not isinstance(part, str) or not part or part.startswith("-"):
+            continue
+        candidate = Path(part).expanduser()
+        if not candidate.is_absolute():
+            candidate = cwd / candidate
+        try:
+            if not candidate.exists():
+                continue
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(ws.root):
+            continue
+        mount = resolved.parent if resolved.is_file() else resolved
+        if mount.is_relative_to(ws.root) or mount in paths:
+            continue
+        paths.append(mount)
+    return paths
+
+
+def _make_import_client(
+    ws: Workspace,
+    entry: dict[str, Any],
+    *,
+    write_paths: list[Path] | None = None,
+) -> _StdioMCPClient:
+    env, _dropped = safe_import_env(ws, entry.get("env"))
+    try:
+        sandbox = prepare_command(
+            entry["command"],
+            workspace_root=ws.root,
+            cwd=entry["cwd"],
+            write_paths=list(write_paths or []),
+            env=env,
+            allow_unisolated=False,
+            extra_ro_paths=_import_extra_ro_paths(entry, ws),
+            allow_network=bool(entry.get("network", False)),
+        )
+    except SandboxError as exc:
+        raise BridgeError(
+            f"cannot sandbox imported MCP server: {exc.message}", exc.code
+        ) from exc
+    return _StdioMCPClient(
+        sandbox.argv,
+        cwd=entry["cwd"],
+        env=sandbox.env,
+        timeout=entry["timeout_seconds"],
+        sandbox=sandbox,
+    )
 
 
 def _discover_one(entry: dict[str, Any], ws: Workspace) -> dict[str, Any]:
@@ -636,15 +710,10 @@ def _discover_one(entry: dict[str, Any], ws: Workspace) -> dict[str, Any]:
             "health": {"status": HealthStatus.DISABLED.value, "error": entry.get("error")},
             "tools": [],
         }
-    env, _dropped = safe_import_env(ws, entry.get("env"))
-    client = _StdioMCPClient(
-        entry["command"],
-        cwd=entry["cwd"],
-        env=env,
-        timeout=entry["timeout_seconds"],
-    )
     started = time.monotonic()
+    client: _StdioMCPClient | None = None
     try:
+        client = _make_import_client(ws, entry)
         client.start()
         init = client.initialize()
         server_info = init.get("serverInfo") if isinstance(init, dict) else None
@@ -700,7 +769,8 @@ def _discover_one(entry: dict[str, Any], ws: Workspace) -> dict[str, Any]:
             "tools": [],
         }
     finally:
-        client.close()
+        if client is not None:
+            client.close()
 
 
 def _report_server(entry: dict[str, Any], discovered: dict[str, Any], ws: Workspace, prior_hashes: dict[str, str]) -> dict[str, Any]:
@@ -712,6 +782,7 @@ def _report_server(entry: dict[str, Any], discovered: dict[str, Any], ws: Worksp
         "tools": [],
         "env_keys": sorted((entry.get("env") or {}).keys()),
         "env_dropped": list(entry.get("env_dropped") or []),
+        "network": bool(entry.get("network", False)),
     }
     if discovered["status"] != "ok":
         report["server_info"] = {}
@@ -950,13 +1021,10 @@ class McpImportManager:
                 f"imported tool {tool_name!r} is not in the operator-approved tool list",
                 "IMPORT_NOT_APPROVED",
             )
-        env, _dropped = safe_import_env(self.ws, entry.get("env"))
-        client = _StdioMCPClient(
-            entry["command"],
-            cwd=entry["cwd"],
-            env=env,
-            timeout=entry["timeout_seconds"],
-        )
+        permissions = (entry.get("permissions") or {}).get(tool_name, ["read"])
+        is_write = any(str(value) in {"write", "execute"} for value in permissions)
+        write_paths = self.ws._sandbox_write_paths() if is_write else []
+        client = _make_import_client(self.ws, entry, write_paths=write_paths)
         try:
             client.start()
             client.initialize()

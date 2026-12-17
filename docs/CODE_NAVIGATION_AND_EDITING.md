@@ -24,10 +24,27 @@ export BRIDGE_LSP_TIMEOUT=5
 ```
 
 The server command comes only from the operator environment, never from a
-tool argument. LSP requests use `Content-Length` JSON-RPC framing with a hard
-deadline. On timeout, the probe returns the static fallback and terminates the
-child process group. Diagnostics map LSP severities and line/column positions
-to the shared `Diagnostic` shape.
+tool argument. Each LSP process runs through the bubblewrap sandbox with a
+read-only workspace, a private writable scratch directory, safe environment
+variables and networking disabled. If isolation is unavailable, diagnostics
+returns `lsp_error` and falls back to static checks; it does not start an
+unsandboxed server. LSP requests use `Content-Length` JSON-RPC framing with a
+hard deadline. On timeout, the probe discards the session, returns the static
+fallback where needed and terminates the child process group.
+
+`EditingService` keeps a small pool of warm LSP sessions keyed by workspace,
+language and command, and reuses them across `ide_diagnostics` and
+`ide_symbols` calls. The default limit is 4 sessions; set
+`BRIDGE_LSP_MAX_SESSIONS` to change it. Idle sessions expire after 60 seconds
+by default; set `BRIDGE_LSP_IDLE_SECONDS` to change it. Expiry, explicit
+service close and process exit close the child process group and remove each
+session scratch directory. A dead or timed-out session is replaced on the
+next request.
+
+`ide_symbols` caches static symbols per file using path, modification time,
+size and language, so workspace-wide queries only parse new or changed files.
+The cache is bounded and evicts least-recently-used entries. Diagnostics map
+LSP severities and line/column positions to the shared `Diagnostic` shape.
 
 ## Multi-file patches
 

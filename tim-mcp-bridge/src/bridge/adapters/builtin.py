@@ -884,7 +884,19 @@ class DartFlutterAdapter(BaseAdapter):
     ecosystems = ("dart", "flutter")
     operations = ("lint", "format_check", "test", "build", "package")
     markers = ("pubspec.yaml",)
-    verified_ecosystems = ("dart",)
+    verified_ecosystems = ("dart", "flutter")
+
+    def verification_map(
+        self,
+        project_dir: Path,
+        toolchains: list[ToolchainStatus] | None = None,
+    ) -> dict[str, str]:
+        statuses = toolchains if toolchains is not None else self.probe(project_dir)
+        result = super().verification_map(project_dir, statuses)
+        flutter = next((item for item in statuses if item.name == "flutter"), None)
+        if flutter is not None and not flutter.installed:
+            result["flutter"] = VerificationStatus.MISSING_TOOLCHAIN.value
+        return result
 
     def markers_present(self, workspace_root: Path, project_dir: Path) -> list[str]:
         return ["pubspec.yaml"] if (project_dir / "pubspec.yaml").is_file() else []

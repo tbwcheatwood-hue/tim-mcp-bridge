@@ -146,6 +146,31 @@ def test_prepare_command_disables_network_and_limits_filesystem(root: Path, tmp_
     assert scratch is not None and not scratch.exists()
 
 
+def test_prepare_command_network_opt_in(root: Path) -> None:
+    isolated = prepare_command(
+        [sys.executable, "-c", "pass"],
+        workspace_root=root,
+        cwd=root / "app",
+    )
+    try:
+        assert isolated.network == "disabled"
+        assert "--unshare-net" in isolated.argv
+    finally:
+        isolated.cleanup()
+    networked = prepare_command(
+        [sys.executable, "-c", "pass"],
+        workspace_root=root,
+        cwd=root / "app",
+        allow_network=True,
+    )
+    try:
+        assert networked.network == "host"
+        assert "--unshare-net" not in networked.argv
+        assert networked.isolated is True
+    finally:
+        networked.cleanup()
+
+
 def test_prepare_command_preserves_non_secret_overrides_only(root: Path) -> None:
     code = (
         "import os\n"

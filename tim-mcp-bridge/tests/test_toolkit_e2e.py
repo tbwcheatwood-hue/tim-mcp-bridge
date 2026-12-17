@@ -255,9 +255,23 @@ async def _full_workflow(tmp_path: Path) -> None:
         names = {tool.name for tool in listing.tools}
         assert EXPECTED_NATIVE_TOOLS.issubset(names), sorted(EXPECTED_NATIVE_TOOLS - names)
 
+        prompts = await asyncio.wait_for(session.list_prompts(), timeout=20.0)
+        prompt_names = {prompt.name for prompt in prompts.prompts}
+        assert "workflow_guide" in prompt_names, prompt_names
+        guide = await asyncio.wait_for(
+            session.get_prompt("workflow_guide", {"project": "cli_app"}), timeout=20.0
+        )
+        guide_text = json.dumps(guide.model_dump(mode="json"))
+        assert "cli_app" in guide_text
+        assert "ide_patch_preview" in guide_text
+        assert "build_run" in guide_text
+
         caps = await _call(session, "bridge_capabilities")
         assert caps.get("ok") is True, caps
         assert EXPECTED_NATIVE_TOOLS.issubset(set(caps.get("supported_tools", [])))
+        assert "workflow_guide" in caps.get("prompts", [])
+        assert caps.get("sdk", {}).get("dynamic_tools", {}).get("available") is True
+        assert caps.get("sdk", {}).get("errors") == []
 
         registry = await _call(session, "bridge_registry_list")
         assert registry.get("ok") is True, registry
