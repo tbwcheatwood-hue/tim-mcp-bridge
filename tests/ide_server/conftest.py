@@ -47,8 +47,26 @@ def settings(repo: Path) -> Settings:
 
 
 @pytest.fixture()
+def opt_in_settings(settings: Settings) -> Settings:
+    return Settings(
+        repo_root=settings.repo_root,
+        db_path=settings.db_path,
+        bridge_cwd=settings.bridge_cwd,
+        action_ttl_seconds=settings.action_ttl_seconds,
+        memory_propose_enabled=True,
+    )
+
+
+@pytest.fixture()
 def client(settings: Settings):
     app = create_app(settings)
+    with TestClient(app, base_url="http://127.0.0.1:8787") as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def opt_in_client(opt_in_settings: Settings):
+    app = create_app(opt_in_settings)
     with TestClient(app, base_url="http://127.0.0.1:8787") as test_client:
         yield test_client
 
