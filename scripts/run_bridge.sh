@@ -2,11 +2,25 @@
 # MCP stdio launcher for Tim's bridge. MCP clients spawn this process directly.
 #   scripts/run_bridge.sh            # speak MCP on stdin/stdout
 #   scripts/run_bridge.sh --selftest # print the tool surface and policy, no MCP
+#   scripts/run_bridge.sh --doctor   # no-write launcher/Python/SDK/state check
 #
 # Keep stdout clean: it carries JSON-RPC frames. Diagnostics go to stderr.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Resolve the script's real location so launching through a symlink or from
+# another working directory still finds the checkout. All paths are quoted so
+# checkouts under directories containing spaces work.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  SOURCE_DIR="$(cd -P -- "$(dirname -- "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "$SOURCE")" >/dev/null 2>&1 && pwd)"
+ROOT="$(cd -P -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
 BRIDGE="$ROOT/tim-mcp-bridge"
 PY="$BRIDGE/.venv/bin/python"
 
