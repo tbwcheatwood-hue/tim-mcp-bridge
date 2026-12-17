@@ -60,6 +60,7 @@ PROJECT_MARKERS = (
     "Cargo.toml",
     "go.mod",
     "Makefile",
+    "CMakeLists.txt",
     "requirements.txt",
     "index.html",
     ".sln",
@@ -502,6 +503,8 @@ class Workspace:
                 kind = "rust"
             elif "go.mod" in markers:
                 kind = "go"
+            elif "CMakeLists.txt" in markers:
+                kind = "native"
             elif "index.html" in markers:
                 kind = "static-web"
             projects.append(

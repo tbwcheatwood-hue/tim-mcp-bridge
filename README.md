@@ -3,7 +3,7 @@
 **A local [MCP](https://modelcontextprotocol.io) server that gives AI assistants the real contents of your workspace — not their memory of it.**
 
 ![MCP protocol 2025-11-25](https://img.shields.io/badge/MCP_2025--11--25-2ea043?style=flat-square)
-![17 tools](https://img.shields.io/badge/tools-17-2f81f7?style=flat-square)
+![33 tools](https://img.shields.io/badge/tools-33-2f81f7?style=flat-square)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square)
 ![stdio transport](https://img.shields.io/badge/transport-stdio-8b949e?style=flat-square)
 ![read-only by default](https://img.shields.io/badge/read--only-default-d29922?style=flat-square)
@@ -28,8 +28,8 @@ This project is a small, dependency-light answer to both: one stdio server that 
 ## What it is
 
 - A **stdio MCP server** (`mcp` Python SDK). No HTTP listener, no database, no daemon — clients spawn it, speak JSON-RPC over stdin/stdout, and it exits.
-- **17 tools** over the workspace: project discovery, file reads, Git status and diffs, task discovery and execution, dev-server control, and loopback service probes.
-- **Read-only by default.** 13 tools are always available; 4 require both `approve=true` *and* a bridge started with writes enabled, further limited to an allowlist of project directories.
+- **33 native tools** over the workspace: project discovery, bounded navigation/diagnostics, atomic multi-file patch preview/apply/undo, Git review, typed language adapters, plan/run/cancel/verify build workflow, loopback previews, operator-approved MCP imports, task discovery and execution, dev-server control, and loopback service probes.
+- **Read-only by default.** 23 tools are always available; 10 require both `approve=true` *and* a bridge started with coding mode enabled, further limited to an explicit write allowlist and named build operations.
 - **Structured refusals.** A denied call returns `{"ok": false, "error": {"code": "READ_ONLY", ...}}` — the model reads a reason instead of guessing at an exception.
 - **An audit trail.** Every allow and deny is appended to `data/bridge_audit.jsonl`; every task run to `data/bridge_runs.jsonl`.
 - A **bundled read-only IDE** (FastAPI + a single HTML page) so you can watch the same tools being called from a UI, and a set of scripts that verify and operate the whole thing.
@@ -92,11 +92,11 @@ tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.tx
 ```
 [ OK ] initialize: tim-mcp-bridge 1.0.0, protocol 2025-11-25
 [ OK ] capabilities: tools, resources, prompts
-[ OK ] tools/list: 17 tools
+[ OK ] tools/list: 33 tools
 [ OK ] bridge_health: live=LIVE simulated=False
          ide_reachable=False read_only=True workspace=/path/to/workspace
 [ OK ] bridge_capabilities: live=LIVE simulated=False
-         tools=17 read_only=True kill_switch=False
+         tools=33 read_only=True kill_switch=False
 RESULT: handshake, discovery and every call succeeded
 ```
 
@@ -269,7 +269,7 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 ```
 .
 ├── tim-mcp-bridge/            # the MCP server package
-│   ├── src/bridge/server.py   #   tool surface (17 tools)
+│   ├── src/bridge/server.py   #   tool surface (33 native tools)
 │   ├── src/bridge/workspace.py#   path scoping, policy, audit, execution
 │   └── tests/                 #   contract tests
 ├── src/ide_server/            # read-only IDE backend (FastAPI) + its MCP client

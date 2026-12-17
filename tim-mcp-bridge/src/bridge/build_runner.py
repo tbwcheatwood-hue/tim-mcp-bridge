@@ -720,6 +720,7 @@ class BuildRunner:
         run_id: str,
         cancel_event: threading.Event,
         stage: str,
+        check_argv: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         out_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
         err_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
@@ -739,13 +740,16 @@ class BuildRunner:
             status = "cancelled"
         else:
             executable = str(argv[0]) if argv else ""
-            if executable and ("/" in executable or os.sep in executable):
-                exe_path = Path(executable)
+            check_executable = str(check_argv[0]) if check_argv else executable
+            if check_argv is not None:
+                executable = check_executable
+            if check_executable and ("/" in check_executable or os.sep in check_executable):
+                exe_path = Path(check_executable)
                 if not exe_path.is_absolute():
                     exe_path = cwd / exe_path
                 exe_exists = exe_path.is_file()
             else:
-                exe_exists = bool(executable) and shutil.which(executable, path=env.get("PATH")) is not None
+                exe_exists = bool(check_executable) and shutil.which(check_executable, path=env.get("PATH")) is not None
             if not exe_exists:
                 command_missing = True
                 status = "command_missing"
@@ -1012,6 +1016,7 @@ class BuildRunner:
                     workspace_root=self.ws.root,
                     cwd=cwd,
                     write_paths=list(write_paths),
+                    env=dict(env),
                     allow_unisolated=False,
                 )
                 cmd_argv = list(getattr(command, "argv", list(argv)))
@@ -1055,6 +1060,7 @@ class BuildRunner:
         budget_seconds: int | None = None,
         max_runs: int | None = None,
         variant: str | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute one validated typed task and return structured results."""
         op = _operation_value(operation)
@@ -1112,10 +1118,25 @@ class BuildRunner:
                 float(getattr(self.ws, "max_task_seconds", MAX_TASK_SECONDS) or MAX_TASK_SECONDS),
             ),
         )
-        run_id = f"build-{int(time.time())}-{os.urandom(3).hex()}"
+        requested_run_id = str(run_id).strip() if run_id is not None else ""
+        if requested_run_id:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", requested_run_id):
+                raise BridgeError(
+                    "run_id must be 1-80 characters of letters, digits, dot, dash or underscore",
+                    "INVALID_ARGUMENT",
+                )
+            generated_run_id = requested_run_id
+        else:
+            generated_run_id = f"build-{int(time.time())}-{os.urandom(3).hex()}"
         cancel_event = threading.Event()
         done_event = threading.Event()
         with _ACTIVE_LOCK:
+            if generated_run_id in _ACTIVE_RUNS:
+                raise BridgeError(
+                    f"build run id is already active: {generated_run_id}",
+                    "RUN_EXISTS",
+                )
+            run_id = generated_run_id
             _ACTIVE_RUNS[run_id] = {
                 "run_id": run_id,
                 "process": None,
@@ -1160,6 +1181,7 @@ class BuildRunner:
                     run_id=run_id,
                     cancel_event=cancel_event,
                     stage="setup",
+                    check_argv=task.setup_argv,
                 )
                 if setup_result["outcome"] != "ok":
                     stage = "setup"
@@ -1207,6 +1229,7 @@ class BuildRunner:
                         run_id=run_id,
                         cancel_event=cancel_event,
                         stage="main",
+                        check_argv=task.argv,
                     )
         finally:
             for handle in sandbox_handles:

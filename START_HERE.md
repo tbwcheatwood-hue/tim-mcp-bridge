@@ -21,7 +21,7 @@ gemini                           # start Gemini with the bridge available
 ```
 Gemini CLI ──┐
              ├──> tim-bridge (MCP, stdio) ──> /home/livingroom/JAWBS
-Freebuff  ───┘        17 tools                  (files, git, tasks, servers)
+Freebuff  ───┘        33 tools                  (files, git, tasks, servers)
                                     │
                                     └──> MCP IDE backend  http://127.0.0.1:8787
 ```
@@ -98,7 +98,7 @@ cd /home/livingroom/JAWBS
 
 The last line must be `RESULT: handshake, discovery and every call succeeded`.
 It spawns the bridge exactly like Gemini does, runs the MCP handshake, lists all
-17 tools and calls the read-only ones. Every value it prints came off the wire.
+33 tools and calls the read-only ones. Every value it prints came off the wire.
 
 ---
 

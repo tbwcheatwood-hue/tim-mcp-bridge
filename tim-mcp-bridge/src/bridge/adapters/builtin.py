@@ -612,8 +612,12 @@ class CppAdapter(BaseAdapter):
             reason = base_reason if not installed.get("gcc") else (None if installed.get("cmake") else "toolchain missing: cmake")
             text = (project_dir / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
             has_tests = "enable_testing(" in text.lower() or "add_test(" in text.lower()
+            targets = re.findall(
+                r"add_executable\s*\(\s*([A-Za-z0-9_.-]+)", text, re.IGNORECASE
+            )
+            cmake_artifacts = tuple(f"build/{target}" for target in targets) or ("build/*",)
             specs: list[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = [
-                ("build", ("cmake", "-S", ".", "-B", "build"), ("cmake", "--build", "build"), ("build/*",)),
+                ("build", ("cmake", "-S", ".", "-B", "build"), ("cmake", "--build", "build"), cmake_artifacts),
             ]
             if has_tests:
                 specs.append(

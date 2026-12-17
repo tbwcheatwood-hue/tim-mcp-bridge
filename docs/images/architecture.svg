@@ -46,7 +46,7 @@
   <rect x="40" y="240" width="1100" height="98" rx="12" fill="#10261f" stroke="#2ea043" stroke-width="2"/>
   <text class="t" x="60" y="274" font-size="17" font-weight="700">MCP server</text>
   <text class="m" x="176" y="274" font-size="13">JSON-RPC · protocol 2025-11-25 · stdio</text>
-  <text class="s" x="60" y="298" font-size="12.5">17 tools: 13 read-only (always available) · 4 approval-gated (need approve=true and writes enabled)</text>
+  <text class="s" x="60" y="298" font-size="12.5">33 native tools: 23 read-only (always available) · 10 approval-gated (need approve=true and coding mode)</text>
   <text class="s" x="60" y="320" font-size="12.5">events, prompts and errors are structured results — a refusal is data, never a silent failure</text>
 
   <line x1="425" y1="338" x2="425" y2="376" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrow)"/>

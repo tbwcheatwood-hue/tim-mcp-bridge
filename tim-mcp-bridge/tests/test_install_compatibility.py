@@ -397,7 +397,7 @@ def test_install_cli_launcher_works_from_other_cwd_and_paths_with_spaces(
     assert selftest.returncode == 0, selftest.stderr
     payload = json.loads(selftest.stdout)
     assert payload["policy"]["read_only"] is True
-    assert len(payload["tools"]) == 17
+    assert len(payload["tools"]) == 33
     assert "bridge_capabilities" in payload["tools"]
     assert "ide_write_file" in payload["tools"]
     assert payload["workspace_root"] == str(workspace.resolve())

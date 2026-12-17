@@ -178,7 +178,14 @@ def _toolchain_ro_paths() -> list[Path]:
             real = Path(found).resolve()
         except OSError:
             continue
-        for candidate in (Path(found).parent, real.parent):
+        tool_candidates = [Path(found).parent, real.parent]
+        # A toolchain installed under an opt-style tree (for example
+        # ~/.local/opt/node/bin/node or .../flutter/bin/flutter) needs its
+        # root read-only so libraries and helper commands remain visible,
+        # even when the bridge process runs with a disposable HOME.
+        if real.parent.name == "bin":
+            tool_candidates.append(real.parent.parent)
+        for candidate in tool_candidates:
             if candidate.exists() and not _is_sensitive_home_path(candidate):
                 candidates.append(candidate)
     unique: list[Path] = []
@@ -270,6 +277,21 @@ def prepare_command(
         if resolved.exists() and resolved not in allowed_writes:
             allowed_writes.append(resolved)
 
+    # Canonicalize an executable path such as ``.../tim-mcp-bridge/../.venv/bin/python``.
+    # The sandbox only mounts the canonical toolchain/venv root, not arbitrary
+    # intermediate parent directories, so resolving argv[0] keeps the command
+    # runnable without widening the mount namespace.
+    normalized_argv = [str(part) for part in argv]
+    if normalized_argv:
+        executable = Path(normalized_argv[0]).expanduser()
+        if os.sep in normalized_argv[0] or "/" in normalized_argv[0]:
+            candidate = executable if executable.is_absolute() else work_dir / executable
+            try:
+                if candidate.exists():
+                    normalized_argv[0] = str(candidate.resolve())
+            except OSError:
+                pass
+
     base_env = safe_child_env(os.environ)
     if env is not None:
         provided = safe_child_env(env)
@@ -302,7 +324,7 @@ def prepare_command(
         unisolated_env["TMPDIR"] = str(scratch / "tmp")
         unisolated_env["TMP"] = str(scratch / "tmp")
         return SandboxCommand(
-            argv=[str(part) for part in argv],
+            argv=normalized_argv,
             env=unisolated_env,
             backend="none",
             isolated=False,
@@ -356,7 +378,7 @@ def prepare_command(
         for key, value in sorted(sandbox_env.items()):
             bwrap.extend(["--setenv", key, value])
         bwrap.append("--")
-        bwrap.extend(str(part) for part in argv)
+        bwrap.extend(str(part) for part in normalized_argv)
         return SandboxCommand(
             argv=bwrap,
             env=sandbox_env,
