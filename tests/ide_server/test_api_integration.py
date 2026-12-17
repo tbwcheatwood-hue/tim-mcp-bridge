@@ -14,7 +14,6 @@ def test_health_reports_live_mode(client):
     assert body["status"] == "ok"
     assert body["mode"] == "LIVE"
     assert body["simulated"] is False
-    assert body["paths"]["settings_path"] == "tim-mcp-bridge/.gemini/settings.json"
     assert body["policy"]["read_only"] is True
     assert body["policy"]["kill_switch"] is False
 

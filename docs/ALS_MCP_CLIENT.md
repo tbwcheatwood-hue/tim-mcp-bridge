@@ -8,8 +8,8 @@ JSON files that use the shared `mcpServers` map:
 | Global | `~/.gemini/config/mcp_config.json` |
 | Workspace | `<workspace>/.agents/mcp_config.json` |
 
-This document only describes the setup. It does not modify any ALS, Gemini or
-other client settings. Configure the file yourself, then restart or refresh
+This document only describes the setup. It does not modify any ALS or other
+client settings. Configure the file yourself, then restart or refresh
 the ALS MCP server list. The bridge is local stdio only; do not add HTTP or
 network listeners.
 

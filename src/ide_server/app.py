@@ -348,7 +348,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        settings_rel = cfg.settings_path
         default_file = f"{cfg.work_dir}/GEMINI.md"
         if not (cfg.repo_root / default_file).is_file():
             default_file = f"{cfg.work_dir}/README.md"
@@ -360,12 +359,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "repo_root": str(cfg.repo_root),
             "repo_name": cfg.repo_root.name,
             "work_dir": cfg.work_dir,
-            "settings_path": settings_rel,
             "default_file": default_file,
             "paths": {
                 "bridge_repo": str(cfg.bridge_cwd),
                 "bridge_python": str(cfg.bridge_python),
-                "settings_path": settings_rel,
                 "db": str(cfg.db_path.relative_to(cfg.repo_root)),
             },
             "bridge": bridge.availability(),

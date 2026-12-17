@@ -39,15 +39,15 @@ It is deliberately not a chat app, not a replacement IDE, and not a second assis
 ## Architecture
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="Three clients — Gemini CLI, Freebuff, and the IDE backend — each spawn the same stdio MCP server, which routes every tool through a policy layer and writes an append-only audit ledger." width="1000">
+  <img src="docs/images/architecture.svg" alt="Independent clients — Freebuff, other stdio MCP clients, and the IDE backend — each spawn the same stdio MCP server, which routes every tool through a policy layer and writes an append-only audit ledger." width="1000">
 </p>
 
-Three clients, one server, and the policy sits in the middle:
+Independent clients, one server, and the policy sits in the middle:
 
 | Client | How it reaches the bridge |
 | --- | --- |
-| **Gemini CLI** | `~/.gemini/settings.json` → spawns `scripts/run_bridge.sh` |
 | **Freebuff** Desktop / CLI | `~/.agents/mcp.json` → spawns the same launcher |
+| **Other stdio MCP clients** | any `mcpServers` config → spawns `scripts/run_bridge.sh` |
 | **IDE backend** | its own MCP client in `src/ide_server/bridge.py`, via `POST /api/mcp/call` |
 
 Because each client spawns its own short-lived child process, they never contend for a port, a lock or a socket. They share the *machine*, not a server instance. Every client sees the same files and the same Git state, and all of them get the same answer from the policy layer.
@@ -194,41 +194,10 @@ Policy is environment, not a config file the model can edit.
 Clients should spawn the per-user launcher at `~/.local/bin/tim-mcp-bridge`
 (after `scripts/install_bridge.sh install`). It calls the checkout's
 `scripts/run_bridge.sh`, which sets `PYTHONPATH` and the policy defaults. Keep
-it that way: Gemini CLI blocks dangerous environment overrides such as
-`PYTHONPATH` inside its own settings file, so putting them in the launcher is
-what makes the integration work at all. For development, the repo
+those in the launcher, not in client configs. For development, the repo
 `scripts/run_bridge.sh` works the same way.
 
 ## Client setup
-
-### Gemini CLI
-
-Add the server to `~/.gemini/settings.json` (back it up first):
-
-```json
-{
-  "mcpServers": {
-    "tim-bridge": {
-      "command": "/absolute/path/to/.local/bin/tim-mcp-bridge",
-      "args": [],
-      "env": {
-        "BRIDGE_WORKSPACE": "/absolute/path/to/workspace",
-        "BRIDGE_READ_ONLY": "true",
-        "BRIDGE_WRITE_ALLOW": "mcp-integration-test",
-        "BRIDGE_IDE_URL": "http://127.0.0.1:8787"
-      }
-    }
-  }
-}
-```
-
-Verify — and note that `Connected` is a necessary but insufficient signal:
-
-```bash
-gemini mcp list          # ✓ tim-bridge: ... (stdio) - Connected
-gemini -p "Use the tim-bridge MCP tool bridge_health and report policy and IDE reachability." \
-  --allowed-mcp-server-names tim-bridge
-```
 
 ### Freebuff
 
@@ -255,7 +224,7 @@ Desktop keeps its own approvals separately in `~/.freebuff/mcp.json`. That file 
 ./scripts/mcp_doctor.sh
 ```
 
-Checks the launcher, the installed per-user launcher and its no-write doctor, the real MCP handshake, the write policy in both client configs, the IDE service and its bind address, Gemini's server list, and Freebuff's config. If Gemini marks the current folder untrusted, the doctor reports that as information instead of failing. Exit code `0` means healthy.
+Checks the launcher, the installed per-user launcher and its no-write doctor, the real MCP handshake, the write policy in the client config, the IDE service and its bind address, and Freebuff's config. Exit code `0` means healthy.
 
 ## Write access is off by default
 
@@ -322,12 +291,10 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 │   ├── run_ide.sh             # IDE backend launcher
 │   ├── mcp_probe.py           # real MCP handshake + real tool calls
 │   ├── mcp_doctor.sh          # one-command health check
-│   ├── mcp_write_toggle.sh    # controlled write access (off by default)
-│   └── gemini-bridge          # Gemini with the bridge and a working model
+│   └── mcp_write_toggle.sh    # controlled write access (off by default)
 ├── docs/WORKFLOW_GUIDE.md     # compact inspect → search → plan → run guide
 ├── docs/                      # security, install, adapter, editing and build docs
 ├── START_HERE.md              # operator guide: open, start, check, reconnect
-├── GEMINI_STARTUP_PROMPT.md   # paste into Gemini at session start
 ├── FREEBUFF_MAINTENANCE_PROMPT.md
 └── AGENTS.md                  # how this repo is built and tested
 ```
@@ -336,8 +303,6 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 
 Being precise about what this does **not** do:
 
-- **Browser Gemini cannot use it.** Google's web app only accepts a public HTTPS MCP URL; it cannot spawn a local stdio process or reach `127.0.0.1`. Only the CLI works, which is where the model's tool calls actually happen.
-- **Free tier quota is per model.** During development, `gemini-3.8-flash` and `gemini-3.1-pro` were exhausted (`429 … limit: 0`) while `gemini-3-flash-preview` still answered. `scripts/gemini-bridge` pins a model for exactly this reason; the quota itself is Google's to change.
 - **The IDE page loads Tailwind and Google Fonts from CDNs.** The backend and the MCP path are entirely local, but the UI is not offline-capable.
 - **Write access is implemented and tested but deliberately left off.** `enable --i-authorize` is the only thing that changes that.
 - **Imported MCP servers are trusted operator code.** The bridge sandboxes them, filters secrets and limits writes to approved scope, but it does not audit their source. Configure only servers you trust; network access is off unless the config sets `network: true`.

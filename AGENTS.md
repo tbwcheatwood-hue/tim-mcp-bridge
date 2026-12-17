@@ -12,7 +12,7 @@ The maintained sub-projects:
 | `k80-investig/` | Tesla K80 / Linux GPU driver investigation: recorded diagnostic baselines and system-state logs | shell, gcc, markdown |
 | `k80-investig-tools/` | Diagnostic tools that produce those baselines: CUDA/Vulkan/driver probes in C | gcc, CUDA, Vulkan |
 | `evolutionary_tree_spiral/` | Evolutionary tree spiral: a self-contained HTML/JS canvas visualization | static HTML, no build |
-| `tim-mcp-bridge/` | Local stdio MCP bridge exposing the workspace and IDE backend to Gemini CLI and Freebuff | Python 3, `mcp` SDK, pytest |
+| `tim-mcp-bridge/` | Local stdio MCP bridge exposing the workspace and IDE backend to Freebuff and other stdio MCP clients | Python 3, `mcp` SDK, pytest |
 
 Other top-level directories are further, independent experiments; do not assume
 one sub-project's conventions apply to another.
@@ -57,8 +57,8 @@ cd tim-mcp-bridge
 ```
 
 Clients spawn `scripts/run_bridge.sh`, which sets `PYTHONPATH` and the
-`BRIDGE_*` policy variables; never hard-code those in a client's MCP config
-(Gemini blocks dangerous env overrides such as `PYTHONPATH`). The IDE backend in
+`BRIDGE_*` policy variables; never hard-code those in a client's MCP config.
+The IDE backend in
 `src/ide_server/` is served by the user unit `tim-mcp-ide.service` on
 `127.0.0.1:8787`, and its suite runs with `.venv/bin/python -m pytest tests/ide_server`.
 

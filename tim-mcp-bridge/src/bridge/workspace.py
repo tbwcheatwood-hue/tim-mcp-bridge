@@ -604,7 +604,6 @@ class Workspace:
             "python_executable": sys.executable,
             "node": _first_line(["node", "--version"]),
             "git": _first_line(["git", "--version"]),
-            "gemini_cli": shutil.which("gemini"),
             "workspace_root": str(self.root),
             "disk": {
                 "total_gb": round(usage.total / 1024**3, 1),

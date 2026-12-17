@@ -12,7 +12,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-GEMINI="$HOME/.gemini/settings.json"
 AGENTS="$HOME/.agents/mcp.json"
 SCOPE="${BRIDGE_WRITE_ALLOW:-mcp-integration-test}"
 ACTION="${1:-status}"
@@ -20,10 +19,10 @@ ACTION="${1:-status}"
 stamp() { date +%Y%m%d-%H%M%S; }
 
 show() {
-  python3 - "$GEMINI" "$AGENTS" "$SCOPE" <<'PY'
+  python3 - "$AGENTS" "$SCOPE" <<'PY'
 import json, sys
-gem, agents, scope = sys.argv[1:4]
-for label, path in (("Gemini  (~/.gemini/settings.json)", gem), ("Freebuff (~/.agents/mcp.json)", agents)):
+agents, scope = sys.argv[1:3]
+for label, path in (("Freebuff (~/.agents/mcp.json)", agents),):
     try:
         cfg = json.load(open(path))
     except Exception as exc:
@@ -48,11 +47,11 @@ PY
 
 set_read_only() {
   local value="$1"
-  python3 - "$GEMINI" "$AGENTS" "$SCOPE" "$value" <<'PY'
+  python3 - "$AGENTS" "$SCOPE" "$value" <<'PY'
 import json, os, shutil, sys, time
-gem, agents, scope, value = sys.argv[1:5]
+agents, scope, value = sys.argv[1:4]
 stamp = time.strftime("%Y%m%d-%H%M%S")
-for path in (gem, agents):
+for path in (agents,):
     try:
         cfg = json.load(open(path))
     except Exception as exc:
@@ -91,7 +90,7 @@ case "$ACTION" in
       cat >&2 <<EOF
 Refusing to enable writes without explicit authorization.
 
-This lets Gemini and Freebuff create and modify files inside:
+This lets Freebuff create and modify files inside:
   $ROOT/$SCOPE
 
 Re-run with the authorization flag if that is what you want:
@@ -103,14 +102,14 @@ EOF
     echo
     echo "Writes ENABLED, still limited to project: $SCOPE"
     echo "Every write/execute call also needs approve=true."
-    echo "Restart Gemini and Freebuff (quit and reopen) so they re-spawn the bridge."
+    echo "Restart Freebuff (quit and reopen) so it re-spawns the bridge."
     echo "Undo with: ./scripts/mcp_write_toggle.sh disable"
     ;;
   disable)
     set_read_only true
     echo
     echo "Writes DISABLED. The bridge is read-only again."
-    echo "Restart Gemini and Freebuff so they re-spawn the bridge."
+    echo "Restart Freebuff so it re-spawns the bridge."
     ;;
   *)
     echo "usage: $0 {status|prepare|enable --i-authorize|disable}" >&2

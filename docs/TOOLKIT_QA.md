@@ -3,8 +3,8 @@
 This document records the client-compatibility and regression checks for the
 standalone toolkit conversion. All tests use disposable workspaces and state
 directories in the system temp directory. They do not change the live v0.1.0
-install, the development checkout, client configuration files, or any ALS /
-Gemini settings. Nothing is pushed, deployed or exposed on a public endpoint.
+install, the development checkout, client configuration files, or any ALS or
+other client settings. Nothing is pushed, deployed or exposed on a public endpoint.
 
 ## Fixture matrix
 

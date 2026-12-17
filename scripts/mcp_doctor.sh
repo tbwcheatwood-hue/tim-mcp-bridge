@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command health check for the Gemini + Freebuff + IDE MCP setup.
+# One-command health check for the Freebuff + IDE MCP setup.
 #   ./scripts/mcp_doctor.sh
 # Exit codes: 0 everything healthy, 1 something needs attention.
 set -uo pipefail
@@ -78,35 +78,6 @@ if [ -e "$installed_launcher" ]; then
   fi
 else
   info "no per-user launcher installed (run: scripts/install_bridge.sh install)"
-fi
-
-echo
-echo "-- Gemini CLI --"
-if command -v gemini >/dev/null 2>&1; then
-  ok "gemini $(gemini --version 2>/dev/null | head -1)"
-  # gemini mcp list writes its server table to stderr, not stdout.
-  gemini_list=$(timeout 90 gemini mcp list 2>&1 || true)
-  if printf '%s' "$gemini_list" | grep -q "tim-bridge.*Connected"; then
-    ok "Gemini sees tim-bridge MCP server (Connected)"
-  elif printf '%s' "$gemini_list" | grep -Eqi "untrusted|Disabled"; then
-    info "Gemini CLI marks this folder untrusted; MCP servers are disabled here (run from a trusted workspace to verify)"
-  else
-    bad "Gemini does not list tim-bridge as Connected (run: gemini mcp list)"
-  fi
-  python3 - "$HOME/.gemini/settings.json" <<'PY' 2>/dev/null
-import json, sys
-try:
-    cfg = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-srv = cfg.get("mcpServers", {}).get("tim-bridge", {})
-if srv:
-    env = srv.get("env", {})
-    print("  [info]   read_only=%s write_allow=%s" % (env.get("BRIDGE_READ_ONLY"), env.get("BRIDGE_WRITE_ALLOW")))
-PY
-  info "model: use scripts/gemini-bridge (pins gemini-3-flash-preview, which has quota)"
-else
-  bad "gemini CLI not on PATH"
 fi
 
 echo

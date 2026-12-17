@@ -130,11 +130,6 @@ class Settings:
             raise ConfigError("index_file must be a plain file name inside the repo root")
         object.__setattr__(self, "index_file", index_name)
 
-    @property
-    def settings_path(self) -> str:
-        """Repository-relative path of the Gemini CLI settings file."""
-        return f"{self.work_dir}/.gemini/settings.json"
-
 
 def load_settings() -> Settings:
     """Build settings from environment variables (secrets stay in memory only)."""
