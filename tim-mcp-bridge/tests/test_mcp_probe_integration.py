@@ -20,6 +20,48 @@ from mcp.client.stdio import stdio_client
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE_SRC = REPO_ROOT / "tim-mcp-bridge" / "src"
 
+EXPECTED_NATIVE_TOOLS = frozenset(
+    {
+        # Existing 17 native tools.
+        "bridge_health",
+        "bridge_capabilities",
+        "system_status",
+        "ide_status",
+        "ide_list_projects",
+        "ide_list_files",
+        "ide_read_file",
+        "ide_list_tasks",
+        "ide_git_status",
+        "ide_git_diff",
+        "ide_read_output",
+        "service_status",
+        "lm_studio_models",
+        "ide_write_file",
+        "ide_run_task",
+        "ide_start_server",
+        "ide_stop_server",
+        # Code navigation and editing.
+        "ide_search_text",
+        "ide_symbols",
+        "ide_diagnostics",
+        "ide_patch_preview",
+        "ide_patch_apply",
+        "ide_patch_undo",
+        # Tool registry and operator-approved MCP imports.
+        "bridge_registry_list",
+        "bridge_registry_inspect",
+        "bridge_import_discover",
+        "bridge_registry_refresh",
+        # Build runner and adapter catalog.
+        "build_plan",
+        "build_run",
+        "build_cancel",
+        "build_preview_start",
+        "build_preview_stop",
+        "build_adapters",
+    }
+)
+
 
 def _snapshot(root: Path) -> dict[str, tuple[int, str]]:
     if not root.exists():
@@ -100,9 +142,11 @@ async def _scenario(tmp_path: Path) -> None:
             assert _field(init, "protocol_version", "protocolVersion")
 
             listing = await asyncio.wait_for(session.list_tools(), timeout=15.0)
-            names = [tool.name for tool in listing.tools]
-            assert "bridge_capabilities" in names
-            assert len(names) == 17
+            names = {tool.name for tool in listing.tools}
+            assert names == EXPECTED_NATIVE_TOOLS, (
+                f"missing={sorted(EXPECTED_NATIVE_TOOLS - names)} "
+                f"unexpected={sorted(names - EXPECTED_NATIVE_TOOLS)}"
+            )
 
             result = await asyncio.wait_for(
                 session.call_tool("bridge_capabilities", {}), timeout=15.0
@@ -114,7 +158,7 @@ async def _scenario(tmp_path: Path) -> None:
             assert payload["transport"] == "stdio"
             assert payload["read_only_mode"] is True
             assert payload["kill_switch"] is False
-            assert "bridge_capabilities" in payload["supported_tools"]
+            assert EXPECTED_NATIVE_TOOLS.issubset(set(payload["supported_tools"]))
             assert payload["workspace_root"] == str(workspace)
 
     # The server was pointed at disposable state only.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import time
@@ -264,7 +265,19 @@ def test_real_probe_uses_disposable_state(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "[ OK ] initialize: tim-mcp-bridge" in result.stdout
-    assert "[ OK ] tools/list: 17 tools" in result.stdout
+    count_match = re.search(r"\[ OK \] tools/list: (\d+) tools", result.stdout)
+    assert count_match is not None, result.stdout
+    assert int(count_match.group(1)) >= 33, result.stdout
+    for required_tool in (
+        "ide_patch_preview",
+        "ide_patch_apply",
+        "ide_search_text",
+        "bridge_registry_list",
+        "build_plan",
+        "build_run",
+        "build_adapters",
+    ):
+        assert required_tool in result.stdout, result.stdout
     assert "[ OK ] bridge_capabilities: live=LIVE simulated=False" in result.stdout
     assert "RESULT: handshake, discovery and every call succeeded" in result.stdout
     after = (_snapshot(root_data), _snapshot(bridge_data))
