@@ -51,6 +51,7 @@ class Settings:
     db_path: Path | None = None
     read_only: bool = True
     kill_switch: bool = False
+    memory_propose_enabled: bool = False
     action_ttl_seconds: int = 60
     max_file_bytes: int = 1024 * 1024
     max_tree_entries: int = 2000
@@ -114,6 +115,7 @@ class Settings:
         if not 5 <= int(self.action_ttl_seconds) <= 3600:
             raise ConfigError("action_ttl_seconds must be between 5 and 3600")
         object.__setattr__(self, "action_ttl_seconds", int(self.action_ttl_seconds))
+        object.__setattr__(self, "memory_propose_enabled", bool(self.memory_propose_enabled))
 
         if not 0.5 <= float(self.mcp_timeout_seconds) <= 120.0:
             raise ConfigError("mcp_timeout_seconds must be between 0.5 and 120")
@@ -145,6 +147,7 @@ def load_settings() -> Settings:
         db_path=Path(os.environ["IDE_DB_PATH"]) if os.environ.get("IDE_DB_PATH") else None,
         read_only=_parse_bool("IDE_READ_ONLY", True),
         kill_switch=_parse_bool("IDE_KILL_SWITCH", False),
+        memory_propose_enabled=_parse_bool("BRIDGE_MEMORY_PROPOSE_ENABLED", False),
         action_ttl_seconds=_parse_int("IDE_ACTION_TTL_SECONDS", 60, 5, 3600),
         gemini_api_key=(os.environ.get("GEMINI_API_KEY") or None),
     )

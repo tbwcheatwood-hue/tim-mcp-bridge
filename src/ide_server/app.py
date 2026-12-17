@@ -200,6 +200,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             raise PolicyError("Read-Only Mode is on; the write was blocked", "READ_ONLY", 423)
 
+    def require_memory_propose(actor: str = "operator") -> None:
+        if cfg.memory_propose_enabled:
+            return
+        audit.record(
+            actor=actor,
+            action="memory.propose",
+            verdict="DENY",
+            details={
+                "code": "MEMORY_PROPOSE_DISABLED",
+                "message": "Memory proposal creation is disabled by default",
+            },
+        )
+        raise PolicyError(
+            "Memory proposal creation is disabled; start with "
+            "BRIDGE_MEMORY_PROPOSE_ENABLED=true to allow queue-only proposals",
+            "MEMORY_PROPOSE_DISABLED",
+            423,
+        )
+
     def require_chat() -> None:
         if runtime.snapshot()["kill_switch"]:
             audit.record(
@@ -321,6 +340,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "simulated": False,
             "read_only": snap["read_only"],
             "kill_switch": snap["kill_switch"],
+            "memory_propose_enabled": cfg.memory_propose_enabled,
             "action_ttl_seconds": cfg.action_ttl_seconds,
             "started_at": snap["started_at"],
             "last_observed": snap["last_observed"],
@@ -354,6 +374,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "files": True,
                 "mcp_stdio": bridge.availability()["available"],
                 "memory_sqlite": True,
+                "memory_propose": cfg.memory_propose_enabled,
                 "action_gate": True,
                 "lm_studio_proxy": True,
                 "gemini_proxy": bool(cfg.gemini_api_key),
@@ -391,6 +412,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": __version__,
             "read_only": snap["read_only"],
             "kill_switch": snap["kill_switch"],
+            "memory_propose_enabled": cfg.memory_propose_enabled,
             "last_observed": snap["last_observed"],
             "latency_avg_ms": round(sum(latencies) / len(latencies), 1) if latencies else None,
             "counts": {
@@ -557,6 +579,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/memory/propose")
     def memory_propose(payload: MemoryProposeRequest) -> dict[str, Any]:
         require_writable("memory.propose")
+        require_memory_propose()
         proposal = memory.propose(
             operation=payload.operation,
             namespace=payload.namespace,
