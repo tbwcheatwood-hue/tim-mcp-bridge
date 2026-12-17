@@ -28,6 +28,9 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .permissions import allowed_operations, require_operation, safe_child_env
+from .sandbox import SandboxError, prepare_command, sandbox_status
+
 VERSION = "1.0.0"
 BRIDGE_NAME = "tim-mcp-bridge"
 
@@ -256,6 +259,7 @@ class Workspace:
             raw = os.environ.get("BRIDGE_WRITE_ALLOW", "mcp-integration-test")
             write_allow = tuple(part.strip() for part in raw.split(",") if part.strip())
         self.write_allow = tuple(write_allow)
+        self.allowed_operations = allowed_operations()
         self.ide_url = (ide_url or os.environ.get("BRIDGE_IDE_URL") or "http://127.0.0.1:8787").rstrip("/")
         data_dir = os.environ.get("BRIDGE_DATA_DIR")
         self.data = Path(data_dir).expanduser().resolve() if data_dir else self.root / "data"
@@ -274,8 +278,11 @@ class Workspace:
     def policy(self) -> dict[str, Any]:
         return {
             "read_only": self.read_only,
+            "coding_mode": not self.read_only,
             "kill_switch": self.kill_switch,
             "write_allow": list(self.write_allow),
+            "allowed_operations": list(self.allowed_operations),
+            "sandbox": sandbox_status(),
             "workspace_root": str(self.root),
             "ide_url": self.ide_url,
         }
@@ -289,7 +296,22 @@ class Workspace:
             "audit_write_failures": self._audit_write_failures,
             "run_log_write_failures": self._run_log_write_failures,
             "last_error": self._last_audit_error or self._last_run_log_error,
+            "sandbox": sandbox_status(),
         }
+
+    def require_operation(self, operation: str, *, approve: bool, tool: str = "build_run") -> str:
+        """Enforce coding-mode named operation policy and approval."""
+        return require_operation(self, operation, approve=approve, tool=tool)
+
+    def _sandbox_write_paths(self) -> list[Path]:
+        if not self.write_allow:
+            return [self.root] if not self.read_only else []
+        paths: list[Path] = []
+        for name in self.write_allow:
+            candidate = (self.root / name).resolve()
+            if candidate.is_relative_to(self.root) and candidate.exists() and candidate not in paths:
+                paths.append(candidate)
+        return paths
 
     def _rotate_log_if_needed(self, path: Path, incoming_bytes: int) -> None:
         """Rotate an existing regular log file to a preserved backup before append."""
@@ -841,8 +863,7 @@ class Workspace:
 
     # -- internals -----------------------------------------------------------
     def _child_env(self) -> dict[str, str]:
-        env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
-        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env = safe_child_env()
         env["BRIDGE_MODE"] = "live"
         return env
 
@@ -911,12 +932,39 @@ class Workspace:
         out_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
         err_capture = _BoundedCapture(MAX_OUTPUT_CHARS)
         process: subprocess.Popen[bytes] | None = None
+        sandbox_cmd: Any | None = None
+        sandbox_info: dict[str, Any] = {"backend": "none", "isolated": False, "network": "host"}
         threads: list[threading.Thread] = []
         try:
+            executable = Path(argv[0]) if argv else None
+            if executable is None or not (
+                (executable.is_file() and os.access(executable, os.X_OK))
+                or shutil.which(str(argv[0]))
+            ):
+                raise FileNotFoundError(f"command not found: {argv[0] if argv else ''}")
+            try:
+                sandbox_cmd = prepare_command(
+                    argv,
+                    workspace_root=self.root,
+                    cwd=cwd,
+                    write_paths=self._sandbox_write_paths(),
+                    env=self._child_env(),
+                    allow_unisolated=False,
+                )
+            except SandboxError as exc:
+                raise BridgeError(
+                    f"cannot run task without isolation: {exc.message}",
+                    exc.code,
+                ) from exc
+            sandbox_info = {
+                "backend": sandbox_cmd.backend,
+                "isolated": sandbox_cmd.isolated,
+                "network": "disabled" if sandbox_cmd.isolated else "host",
+            }
             process = subprocess.Popen(  # noqa: S603 - argv comes from task discovery
-                argv,
+                sandbox_cmd.argv,
                 cwd=str(cwd),
-                env=self._child_env(),
+                env=sandbox_cmd.env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -955,6 +1003,8 @@ class Workspace:
                             stream.close()
                         except OSError:
                             pass
+            if sandbox_cmd is not None:
+                sandbox_cmd.cleanup()
         stdout, stdout_truncated, stdout_bytes = out_capture.result()
         stderr, stderr_truncated, stderr_bytes = err_capture.result()
         if status == "command_missing":
@@ -990,6 +1040,7 @@ class Workspace:
             "stderr": stderr,
             "stdout_bytes": stdout_bytes,
             "stderr_bytes": stderr_bytes,
+            "sandbox": sandbox_info,
             "finished_at": utc_now(),
         }
         self._append(self.runs_path, record)
