@@ -454,6 +454,58 @@ def test_preview_binds_loopback_only_and_stops(root: Path, monkeypatch: pytest.M
     assert read_only.value.code == "READ_ONLY"
 
 
+def test_preview_blocks_protected_files_and_escaping_symlinks(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dist = root / "app" / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("preview-ok", encoding="utf-8")
+    (dist / ".env").write_text("SECRET=1", encoding="utf-8")
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    (dist / "leak.txt").symlink_to(outside)
+    task = make_task("fast", "test", [sys.executable, "-c", "pass"])
+    _ws, runner, _adapters = make_runner(root, [task])
+    monkeypatch.setenv("BRIDGE_ALLOWED_OPERATIONS", "preview")
+    started = runner.preview_start("app", port=0, approve=True)
+    try:
+        with urllib.request.urlopen(started["url"], timeout=5) as response:
+            listing = response.read().decode("utf-8")
+        assert "preview-ok" in listing
+        assert ".env" not in listing
+        assert "leak.txt" not in listing
+        for path in (".env", "leak.txt"):
+            with pytest.raises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(started["url"] + path, timeout=5)
+            assert denied.value.code == 404
+    finally:
+        runner.preview_stop(started["preview_id"], approve=True)
+
+
+def test_artifact_report_ignores_protected_and_escaping_symlinks(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("OUTSIDE-SECRET", encoding="utf-8")
+    (root / "app" / "leak.txt").symlink_to(outside)
+    (root / "app" / ".env").write_text("SECRET=1", encoding="utf-8")
+    task = make_task(
+        "fast",
+        "test",
+        [sys.executable, "-c", "pass"],
+        artifacts=(".env", "leak.txt"),
+    )
+    _ws, runner, _adapters = make_runner(root, [task])
+    monkeypatch.setenv("BRIDGE_ALLOWED_OPERATIONS", "test")
+    result = runner.run("app", "test", approve=True)
+    assert result["ok"] is True, result
+    artifacts = result["artifacts"]
+    assert len(artifacts) == 2
+    assert all(item["exists"] is False for item in artifacts)
+    assert all(item.get("sha256") is None for item in artifacts)
+    assert "OUTSIDE-SECRET" not in json.dumps(result)
+
+
 def test_preview_requires_named_preview_operation(root: Path, monkeypatch: pytest.MonkeyPatch):
     (root / "app" / "dist").mkdir()
     (root / "app" / "dist" / "index.html").write_text("ok", encoding="utf-8")

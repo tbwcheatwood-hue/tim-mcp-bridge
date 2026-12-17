@@ -25,13 +25,54 @@ _PATH_ARG_KEYS = frozenset(
         "file",
         "files",
         "file_path",
+        "filepath",
+        "filename",
+        "file_name",
         "directory",
         "directories",
+        "dir",
+        "folder",
+        "folders",
         "project",
         "root",
         "target",
+        "targets",
+        "target_path",
+        "destination",
+        "dest",
+        "output",
+        "output_path",
+        "output_dir",
+        "source_path",
+        "src_path",
+        "save_path",
+        "cwd",
+        "workdir",
+        "working_dir",
     }
 )
+_PATH_ARG_SUFFIXES = (
+    "_path",
+    "_paths",
+    "_file",
+    "_files",
+    "_dir",
+    "_directory",
+    "_folder",
+    "_root",
+    "_target",
+    "_dest",
+    "_destination",
+    "_output",
+    "_cwd",
+)
+
+
+def _is_path_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    normalized = key.strip().lower().replace("-", "_")
+    return normalized in _PATH_ARG_KEYS or normalized.endswith(_PATH_ARG_SUFFIXES)
 _BLOCKING_HEALTH = {
     HealthStatus.UNAVAILABLE.value: "IMPORT_UNAVAILABLE",
     HealthStatus.SCHEMA_CHANGED.value: "IMPORT_SCHEMA_CHANGED",
@@ -485,9 +526,25 @@ class ToolRegistry:
             spec.health = health
         else:
             spec.health.setdefault("last_success_at", _utc_now())
+        if not is_write:
+            self.ws._audit(
+                spec.name,
+                "ALLOW",
+                {
+                    "source": "imported",
+                    "server_id": spec.source_id,
+                    "tool": spec.original_name,
+                    "is_error": bool(result.get("is_error")),
+                },
+            )
         return result
 
     def _record_failure(self, spec: ToolSpec, code: str) -> None:
+        self.ws._audit(
+            spec.name,
+            "DENY",
+            {"code": code, "source": "imported", "server_id": spec.source_id},
+        )
         health = dict(spec.health)
         failures = int(health.get("failure_count", 0) or 0) + 1
         health.update(
@@ -518,12 +575,18 @@ class ToolRegistry:
                 for item in value:
                     visit(item)
             elif isinstance(value, dict):
-                for item in value.values():
-                    visit(item)
+                for nested_key, item in value.items():
+                    if _is_path_key(nested_key):
+                        visit(item)
 
-        for key, value in arguments.items():
-            if key in _PATH_ARG_KEYS:
-                visit(value)
+        def scan(mapping: dict[str, Any]) -> None:
+            for key, value in mapping.items():
+                if _is_path_key(key):
+                    visit(value)
+                elif isinstance(value, dict):
+                    scan(value)
+
+        scan(arguments)
         return targets
 
 

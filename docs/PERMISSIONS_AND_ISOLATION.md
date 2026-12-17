@@ -66,6 +66,11 @@ avoids silently falling back to an unsandboxed host process. Unit tests may
 pass `allow_unisolated=True` only for explicit fallback checks; production tool
 handlers always use the default (`False`).
 
+Explicit non-secret environment overrides from adapters (for example
+`CARGO_NET_OFFLINE`) are passed into the sandbox. Host secrets are never
+inherited, and secret-looking, `HOME`/`TMPDIR` and reserved `BRIDGE_*` names
+are dropped.
+
 ### Scope and limits
 
 - Argument and path validation are not a sandbox by themselves. The isolation
@@ -76,3 +81,14 @@ handlers always use the default (`False`).
   arbitrary shell, exploit generation or autonomous intrusion support.
 - Imported MCP servers and provider configuration are operator-owned; the
   bridge does not install servers or let a tool grant itself extra access.
+  Imported servers run as approved host subprocesses with a filtered
+  environment, workspace working directory and bridge-level path/approval
+  checks; they are not bubblewrap-sandboxed, so configure only trusted servers.
+- The legacy `ide_start_server` tool starts a detached project dev server with
+  a safe environment and workspace working directory so it can listen on
+  loopback; unlike `ide_run_task` and `build_run`, project code there is not
+  bubblewrap-isolated. Prefer `build_preview_start` for static previews.
+- Local preview serves only regular files inside its project/dist root and
+  refuses protected files (including `.env` and VCS directories) and symlinks
+  that escape that root. Artifact reports skip protected files and escaping
+  symlinks as well.

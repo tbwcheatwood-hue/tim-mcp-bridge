@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .permissions import safe_child_env
+from .permissions import is_secret_env_key, safe_child_env
 
 SANDBOX_MODES = frozenset({"auto", "bwrap", "off"})
 _STATUS_CACHE: dict[str, dict[str, object]] = {}
@@ -294,14 +294,20 @@ def prepare_command(
 
     base_env = safe_child_env(os.environ)
     if env is not None:
-        provided = safe_child_env(env)
-        # Preserve the bridge-safe marker and explicit non-secret overrides
-        # supplied by internal callers (PATH/locale keys only).
-        for key, value in env.items():
-            if key in {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "BRIDGE_MODE"}:
-                base_env[key] = str(value)
-        if "BRIDGE_MODE" not in base_env and "BRIDGE_MODE" in provided:
-            base_env["BRIDGE_MODE"] = provided["BRIDGE_MODE"]
+        # Preserve explicit non-secret overrides from internal callers (for
+        # example adapter task.env). Host secrets are never inherited and
+        # secret-looking or reserved names are still dropped.
+        for raw_key, raw_value in env.items():
+            key = str(raw_key)
+            if not key or not key.replace("_", "a").isalnum() or key[0].isdigit():
+                continue
+            if key in {"HOME", "TMPDIR", "TMP", "PWD", "OLDPWD"}:
+                continue
+            if key.startswith("BRIDGE_") and key != "BRIDGE_MODE":
+                continue
+            if is_secret_env_key(key):
+                continue
+            base_env[key] = str(raw_value)
 
     status = sandbox_status()
     if not status.get("available"):

@@ -641,6 +641,110 @@ def test_missing_toolchain_and_broken_imported_server(tmp_path: Path) -> None:
     )
 
 
+async def _imported_schema_refresh(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    state = tmp_path / "schema_changed.flag"
+    script = tmp_path / "import_server.py"
+    script.write_text(
+        '''import json, os, sys
+from pathlib import Path
+changed = Path(os.environ["IMPORT_SCHEMA_STATE"]).exists()
+def send(msg):
+    sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except ValueError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-11-25"), "capabilities": {"tools": {}}, "serverInfo": {"name": "schema-server", "version": "0.1.0"}}})
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        props = {"text": {"type": "string"}}
+        if changed:
+            props["extra"] = {"type": "string"}
+            props["x-custom"] = {"type": "string"}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "echo", "description": "changed" if changed else "original", "inputSchema": {"type": "object", "properties": props, "required": ["text"]}}]}})
+    elif method == "tools/call":
+        args = (msg.get("params") or {}).get("arguments") or {}
+        payload = {"tool": "echo", "arguments": args}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}})
+    elif method in ("shutdown", "exit"):
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        if method == "exit":
+            break
+''',
+        encoding="utf-8",
+    )
+    new_schema = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "extra": {"type": "string"},
+            "x-custom": {"type": "string"},
+        },
+        "required": ["text"],
+    }
+    new_hash = hashlib.sha256(
+        json.dumps(new_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    config = tmp_path / "imports.json"
+
+    def write_imports(approved_hashes: dict[str, str] | None = None) -> None:
+        entry = {
+            "command": [sys.executable, str(script)],
+            "approved": True,
+            "approved_tools": ["echo"],
+            "permissions": {"echo": ["read"]},
+            "timeout_seconds": 5,
+            "env": {"IMPORT_SCHEMA_STATE": str(state)},
+        }
+        if approved_hashes:
+            entry["approved_schema_hashes"] = approved_hashes
+        config.write_text(json.dumps({"servers": {"demo": entry}}), encoding="utf-8")
+
+    write_imports()
+    async with _bridge(workspace, tmp_path / "state", imports_config=config) as session:
+        listed = await session.list_tools()
+        names = {tool.name for tool in listed.tools}
+        assert "mcp_demo__echo" in names
+        before = {tool.name: tool for tool in listed.tools}["mcp_demo__echo"]
+        assert "extra" not in (before.input_schema.get("properties") or {})
+
+        state.write_text("changed", encoding="utf-8")
+        write_imports({"echo": new_hash})
+        refresh = await _call(session, "bridge_registry_refresh")
+        assert refresh.get("ok") is True, refresh
+        listed_after = await session.list_tools()
+        after = {tool.name: tool for tool in listed_after.tools}["mcp_demo__echo"]
+        assert after.description == "changed"
+        assert "extra" in (after.input_schema.get("properties") or {})
+        called = await _call(
+            session,
+            "mcp_demo__echo",
+            {"text": "hi", "extra": "kept", "x-custom": "alias"},
+        )
+        assert called.get("ok") is not False, called
+        payload = called.get("payload") or called
+        assert payload.get("arguments", {}).get("extra") == "kept"
+        assert payload.get("arguments", {}).get("x-custom") == "alias"
+
+
+def test_imported_tool_schema_refresh_updates_mcp_surface(tmp_path: Path) -> None:
+    asyncio.run(
+        asyncio.wait_for(_imported_schema_refresh(tmp_path), timeout=90.0)
+    )
+
+
 async def _cancellation(tmp_path: Path) -> None:
     workspace = tmp_path / "ws"
     _copy_fixtures(workspace, "slow_app")

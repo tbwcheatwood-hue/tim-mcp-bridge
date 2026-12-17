@@ -791,6 +791,7 @@ class McpImportManager:
 
     def discover(self, server_id: str | None = None) -> dict[str, Any]:
         """Return operator config status and discovered schemas without registering."""
+        self.ws._require_live("bridge_import_discover", write=False)
         info = self._load()
         base = {
             "configured": info["configured"],
@@ -822,6 +823,7 @@ class McpImportManager:
 
     def refresh(self) -> dict[str, Any]:
         """Reload the operator config, discover selected tools and update the registry."""
+        self.ws._require_live("bridge_registry_refresh", write=False)
         info = self._load()
         report: dict[str, Any] = {
             "configured": info["configured"],
@@ -979,6 +981,7 @@ class McpImportManager:
         ]
 
     def registry_list(self) -> dict[str, Any]:
+        self.ws._require_live("bridge_registry_list", write=False)
         tools = self.registry.list_tools(include_schema=True)
         return {
             "count": len(tools),
@@ -988,6 +991,7 @@ class McpImportManager:
         }
 
     def registry_inspect(self, name: str) -> dict[str, Any]:
+        self.ws._require_live("bridge_registry_inspect", write=False)
         tool = self.registry.inspect(name)
         if tool is None:
             raise BridgeError(f"unknown tool: {name}", "TOOL_NOT_FOUND")
@@ -1002,6 +1006,7 @@ class McpImportManager:
 
 def registry_list(registry: ToolRegistry) -> dict[str, Any]:
     """Payload for the read-only ``bridge_registry_list`` tool."""
+    registry.ws._require_live("bridge_registry_list", write=False)
     tools = registry.list_tools(include_schema=True)
     return {
         "count": len(tools),
@@ -1022,6 +1027,7 @@ def _health_counts(tools: list[dict[str, Any]]) -> dict[str, int]:
 
 def registry_inspect(registry: ToolRegistry, name: str) -> dict[str, Any]:
     """Payload for the read-only ``bridge_registry_inspect`` tool."""
+    registry.ws._require_live("bridge_registry_inspect", write=False)
     tool = registry.inspect(name)
     if tool is None:
         raise BridgeError(f"unknown tool: {name}", "TOOL_NOT_FOUND")

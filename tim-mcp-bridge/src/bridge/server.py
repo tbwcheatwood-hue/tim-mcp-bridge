@@ -153,25 +153,31 @@ def _capabilities_for(name: str) -> tuple[str, ...]:
 
 
 def _imported_arg_model(tool_name: str, schema: dict[str, Any]) -> Any:
-    from pydantic import ConfigDict, create_model
+    from pydantic import ConfigDict, Field, create_model
 
     from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase
+
+    class _ImportedArgsBase(ArgModelBase):
+        model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+        def model_dump_one_level(self) -> dict[str, Any]:
+            data = super().model_dump_one_level()
+            for key in self.model_extra or {}:
+                data[key] = getattr(self, key)
+            return data
 
     raw_props = schema.get("properties") if isinstance(schema, dict) else {}
     props = raw_props if isinstance(raw_props, dict) else {}
     required = set(schema.get("required") or []) if isinstance(schema, dict) else set()
     fields: dict[str, Any] = {}
-    for key in props:
-        if not isinstance(key, str) or not key.isidentifier() or key.startswith("__"):
+    for index, key in enumerate(props):
+        if not isinstance(key, str) or not key or key.startswith("__"):
             continue
-        fields[key] = (Any, ... if key in required else None)
+        field_name = key if key.isidentifier() else f"arg_{index}"
+        default = ... if key in required else None
+        fields[field_name] = (Any, Field(default=default, alias=key) if field_name != key else default)
     safe_name = "ImportedToolArgs_" + "".join(ch if ch.isalnum() else "_" for ch in tool_name)
-    return create_model(
-        safe_name,
-        __base__=ArgModelBase,
-        __config__=ConfigDict(extra="allow"),
-        **fields,
-    )
+    return create_model(safe_name, __base__=_ImportedArgsBase, **fields)
 
 
 def build_server(workspace: Workspace | None = None) -> Any:
@@ -266,9 +272,17 @@ def build_server(workspace: Workspace | None = None) -> Any:
             except Exception:
                 pass
             exposed_imported.discard(name)
-        for name in sorted(current - exposed_imported):
+        # Re-register every imported tool so schema, description, permissions
+        # and health changes after a refresh are visible to MCP clients.
+        for name in sorted(current | exposed_imported):
+            if name in exposed_imported:
+                try:
+                    server._tool_manager.remove_tool(name)
+                except Exception:
+                    pass
+                exposed_imported.discard(name)
             spec = registry.get(name)
-            if spec is None or name in SUPPORTED_TOOLS:
+            if name not in current or spec is None or name in SUPPORTED_TOOLS:
                 continue
             schema = copy.deepcopy(spec.input_schema)
             try:
@@ -477,21 +491,25 @@ def build_server(workspace: Workspace | None = None) -> Any:
     @register
     def bridge_registry_list() -> dict[str, Any]:
         """List native and operator-approved imported tools with schemas, source, permissions and health."""
+        ws._require_live("bridge_registry_list", write=False)
         return _ok(registry_list(registry))
 
     @register
     def bridge_registry_inspect(name: str) -> dict[str, Any]:
         """Inspect one registered tool: schema, source, capabilities, permissions and health."""
+        ws._require_live("bridge_registry_inspect", write=False)
         return _ok(registry_inspect(registry, name))
 
     @register
     def bridge_import_discover(server_id: str | None = None) -> dict[str, Any]:
         """Discover operator-configured MCP import server schemas and health without registering."""
+        ws._require_live("bridge_import_discover", write=False)
         return _ok(import_discover(imports, server_id))
 
     @register
     def bridge_registry_refresh() -> dict[str, Any]:
         """Refresh operator-approved MCP imports; broken servers never break native tools."""
+        ws._require_live("bridge_registry_refresh", write=False)
         report = registry_refresh(imports)
         sync_imported_tools()
         report = dict(report)

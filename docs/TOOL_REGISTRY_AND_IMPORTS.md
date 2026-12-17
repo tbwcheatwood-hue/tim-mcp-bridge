@@ -123,10 +123,18 @@ Imported tools pass through the same rules as native tools:
   `approve=true` or the remote description claims no approval is needed.
 - The bridge-level `approve` flag is stripped before arguments are forwarded
   to the imported server.
-- Other common path keys (`path`, `paths`, `file`, `files`, `file_path`,
-  `directory`, `directories`, `project`, `root`, `target`) are resolved with
-  the workspace path policy and refused with `PATH_DENIED` if they escape or
-  target protected paths.
+- Common and named path keys (`path`, `paths`, `file`, `files`, `file_path`,
+  `directory`, `directories`, `project`, `root`, `target`, `destination`,
+  `dest`, `output`, `target_path`, `output_path`, `cwd`, and `_path`/`_file`/
+  `_dir`/`_target`/`_dest`/`_output` suffixes) are resolved with the workspace
+  path policy and refused with `PATH_DENIED` if they escape or target protected
+  paths. Nested objects are scanned for path-like keys; content fields are not
+  mistaken for paths.
+- The `bridge_registry_list`, `bridge_registry_inspect`,
+  `bridge_import_discover` and `bridge_registry_refresh` tools also obey
+  `BRIDGE_KILL_SWITCH`. After `bridge_registry_refresh`, the MCP tool surface
+  is rebuilt so changed schemas, descriptions and annotations take effect
+  without restarting the bridge.
 
 Argument schemas are validated before dispatch (required fields, primitive and
 array/object types, enums, `additionalProperties: false`, and nested items).

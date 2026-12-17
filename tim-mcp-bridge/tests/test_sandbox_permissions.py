@@ -146,6 +146,43 @@ def test_prepare_command_disables_network_and_limits_filesystem(root: Path, tmp_
     assert scratch is not None and not scratch.exists()
 
 
+def test_prepare_command_preserves_non_secret_overrides_only(root: Path) -> None:
+    code = (
+        "import os\n"
+        "print('flag=' + str(os.environ.get('TASK_FLAG')))\n"
+        "print('secret=' + str(os.environ.get('AWS_SECRET_ACCESS_KEY')))\n"
+        "print('home=' + os.environ.get('HOME',''))\n"
+    )
+    prepared = prepare_command(
+        [sys.executable, "-c", code],
+        workspace_root=root,
+        cwd=root / "app",
+        env={
+            "TASK_FLAG": "enabled",
+            "AWS_SECRET_ACCESS_KEY": "must-not-pass",
+            "BRIDGE_READ_ONLY": "false",
+            "HOME": "/host-home",
+        },
+    )
+    try:
+        import subprocess
+
+        completed = subprocess.run(
+            prepared.argv,
+            env=prepared.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    finally:
+        prepared.cleanup()
+    assert completed.returncode == 0, completed.stderr
+    assert "flag=enabled" in completed.stdout
+    assert "secret=None" in completed.stdout
+    assert "home=/bridge-scratch/home" in completed.stdout
+
+
 def test_prepare_command_rejects_outside_cwd_and_write_path(root: Path, tmp_path: Path) -> None:
     with pytest.raises(SandboxError) as cwd_error:
         prepare_command(["/bin/true"], workspace_root=root, cwd=tmp_path)

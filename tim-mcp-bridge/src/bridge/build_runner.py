@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import html
+import io
 import json
 import os
 import re
@@ -26,6 +28,7 @@ import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import quote
 
 from .contracts import Artifact, BuildTask, Diagnostic, Operation, ProjectInfo
 from .workspace import (
@@ -33,6 +36,7 @@ from .workspace import (
     MAX_OUTPUT_CHARS,
     MAX_TASK_SECONDS,
     Workspace,
+    is_protected,
     utc_now,
 )
 
@@ -411,6 +415,52 @@ def parse_diagnostics(
 class _PreviewHandler(SimpleHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _root(self) -> Path:
+        return Path(getattr(self, "directory", os.getcwd())).resolve()
+
+    def translate_path(self, path: str) -> str:
+        root = self._root()
+        translated = Path(super().translate_path(path)).resolve()
+        if not translated.is_relative_to(root):
+            return str(root / "__bridge_preview_denied__")
+        rel = translated.relative_to(root).parts
+        if rel and is_protected(rel):
+            return str(root / "__bridge_preview_denied__")
+        return str(translated)
+
+    def list_directory(self, path: str) -> Any:
+        root = self._root()
+        try:
+            names = os.listdir(path)
+        except OSError:
+            self.send_error(404, "No such file")
+            return None
+        entries: list[tuple[str, bool]] = []
+        for name in sorted(names):
+            full = Path(path) / name
+            try:
+                resolved = full.resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root):
+                continue
+            rel = resolved.relative_to(root).parts
+            if rel and is_protected(rel):
+                continue
+            entries.append((name, resolved.is_dir()))
+        lines = ["<!DOCTYPE html><html><body><h1>Preview</h1><ul>"]
+        for name, is_dir in entries:
+            href = quote(name) + ("/" if is_dir else "")
+            label = html.escape(name + ("/" if is_dir else ""))
+            lines.append(f'<li><a href="{href}">{label}</a></li>')
+        lines.append("</ul></body></html>")
+        body = "".join(lines).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return io.BytesIO(body)
 
 
 class BuildRunner:
@@ -976,25 +1026,51 @@ class BuildRunner:
                     ).to_dict()
                 )
                 continue
+            found_valid = False
             for match in matches[:100]:
                 if not match.is_file():
                     continue
                 try:
-                    data = match.read_bytes()
+                    resolved = match.resolve()
+                except OSError:
+                    continue
+                if not resolved.is_relative_to(self.ws.root):
+                    continue
+                rel = resolved.relative_to(self.ws.root).parts
+                lowered = tuple(part.lower() for part in rel)
+                name = lowered[-1] if lowered else ""
+                if any(part in {".git", ".hg", ".svn"} for part in lowered):
+                    continue
+                if name == ".env" or (
+                    name.startswith(".env.")
+                    and name.rsplit(".", 1)[-1] not in {"example", "sample", "template"}
+                ):
+                    continue
+                if name.endswith((".pem", ".key", ".p12", ".pfx")):
+                    continue
+                try:
+                    data = resolved.read_bytes()
                     size = len(data)
                     digest = hashlib.sha256(data).hexdigest()
                 except OSError:
                     size = None
                     digest = None
+                found_valid = True
                 artifacts.append(
                     Artifact(
-                        path=self.ws.relative(match.resolve())
-                        if match.resolve().is_relative_to(self.ws.root)
-                        else str(match),
+                        path=self.ws.relative(resolved),
                         kind="file",
                         exists=True,
                         bytes=size,
                         sha256=digest,
+                        pattern=pattern,
+                    ).to_dict()
+                )
+            if not found_valid:
+                artifacts.append(
+                    Artifact(
+                        path=pattern,
+                        exists=False,
                         pattern=pattern,
                     ).to_dict()
                 )

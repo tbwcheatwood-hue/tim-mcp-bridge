@@ -505,6 +505,70 @@ def test_imported_read_path_argument_is_confined_to_workspace(
     assert ok["payload"]["arguments"]["path"] == "app/hello.txt"
 
 
+def test_imported_extra_args_and_nested_path_checks(ws: Workspace, tmp_path: Path) -> None:
+    from bridge.server import _imported_arg_model
+
+    model = _imported_arg_model(
+        "demo",
+        {
+            "type": "object",
+            "properties": {"x-custom": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["x-custom"],
+            "additionalProperties": True,
+        },
+    )
+    dumped = model.model_validate({"x-custom": "ok", "text": "t", "extra": 3}).model_dump_one_level()
+    assert dumped["x-custom"] == "ok"
+    assert dumped["extra"] == 3
+
+    script = write_fake_server(tmp_path / "srv")
+    config = write_config(tmp_path / "imports.json", {"demo": standard_server(script)})
+    registry = ToolRegistry(ws)
+    manager = McpImportManager(ws, registry, config_path=config)
+    manager.refresh()
+    name = "mcp_demo__write_file"
+    for arguments in (
+        {"path": "app/out.txt", "destination": "../outside.txt", "approve": True},
+        {"path": "app/out.txt", "options": {"destination": "../outside.txt"}, "approve": True},
+        {"path": "app/out.txt", "file": {"path": "../outside.txt"}, "approve": True},
+    ):
+        with pytest.raises(BridgeError) as denied:
+            registry.call(name, arguments)
+        assert denied.value.code == "PATH_DENIED"
+    ok = registry.call(
+        name,
+        {
+            "path": "app/out.txt",
+            "content": "../not-a-path",
+            "files": [{"path": "app/inside.txt", "content": "../also-not-a-path"}],
+            "approve": True,
+        },
+    )
+    assert ok["payload"]["arguments"]["files"][0]["path"] == "app/inside.txt"
+
+
+def test_kill_switch_blocks_import_and_registry_tools(
+    ws: Workspace, tmp_path: Path
+) -> None:
+    script = write_fake_server(tmp_path / "srv")
+    config = write_config(tmp_path / "imports.json", {"demo": standard_server(script)})
+    registry = ToolRegistry(ws)
+    registry.register(native_spec())
+    manager = McpImportManager(ws, registry, config_path=config)
+    ws.kill_switch = True
+    for call in (
+        lambda: manager.discover(),
+        lambda: manager.refresh(),
+        lambda: import_discover(manager),
+        lambda: registry_refresh(manager),
+        lambda: registry_list_payload(registry),
+        lambda: registry_inspect_payload(registry, "native_echo"),
+    ):
+        with pytest.raises(BridgeError) as denied:
+            call()
+        assert denied.value.code == "KILL_SWITCH"
+
+
 def test_schema_change_blocks_imported_tool_without_breaking_native_tools(
     ws: Workspace, tmp_path: Path
 ) -> None:
