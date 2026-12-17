@@ -149,6 +149,7 @@ class BuildTask:
     label: str
     argv: tuple[str, ...]
     cwd: str
+    setup_argv: tuple[str, ...] = ()
     source: str = "adapter"
     trusted: bool = True
     downloads: bool = False
@@ -162,8 +163,12 @@ class BuildTask:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["argv"] = list(self.argv)
+        data["setup_argv"] = list(self.setup_argv)
         data["artifacts"] = list(self.artifacts)
         data["command"] = " ".join(_quote(a) for a in self.argv)
+        data["setup_command"] = (
+            " ".join(_quote(a) for a in self.setup_argv) if self.setup_argv else None
+        )
         data["operation"] = self.operation.value if isinstance(self.operation, Operation) else str(self.operation)
         return data
 
