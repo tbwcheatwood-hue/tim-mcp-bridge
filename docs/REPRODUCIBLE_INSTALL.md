@@ -26,6 +26,8 @@ After pulling new code, refresh an existing per-user launcher with:
 
 ```bash
 ./scripts/install_bridge.sh update
+# also add desktop and application-menu shortcuts if not installed yet:
+./scripts/install_bridge.sh update --desktop
 ```
 
 From a fresh git checkout at the repository root:
@@ -67,8 +69,13 @@ It verifies:
 - Python is `>=3.10`;
 - the MCP SDK imports and reports its version and server API;
 - the workspace root exists and is a directory;
-- state paths (`BRIDGE_DATA_DIR` or `<workspace>/data`, plus memory, audit, and
-  run-log paths) are valid and their nearest existing parent is writable;
+- a read-only bubblewrap probe can run the bridge interpreter with the same
+  toolchain mounts used for project commands;
+- when `BRIDGE_PROJECT_CONFIG` is set, the project config is valid and its
+  project root and tasks stay inside the workspace;
+- state paths (`BRIDGE_DATA_DIR`, defaulting to the per-user data dir, plus
+  memory, audit, and run-log paths) are valid and their nearest existing parent
+  is writable;
 - when install metadata exists in the state directory or `--installed-launcher`
   is passed, the installed per-user launcher exists, is executable and passes
   its own no-write `--doctor` check.

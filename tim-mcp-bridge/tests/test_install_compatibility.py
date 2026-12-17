@@ -26,6 +26,7 @@ from bridge.install import (  # noqa: E402
     migrate_legacy_state,
     rollback_migration,
     state_status,
+    uninstall_launcher,
     update_launcher,
 )
 
@@ -586,6 +587,119 @@ def test_install_cli_update_refreshes_existing_launcher(tmp_path: Path) -> None:
     )
     assert failed.returncode == 1
     assert "no existing per-user install" in failed.stderr
+
+
+def test_install_cli_desktop_entries_update_status_and_uninstall(tmp_path: Path) -> None:
+    repo_copy = _copy_repo_with_spaces(tmp_path)
+    bin_dir = tmp_path / "bin dir with spaces"
+    data_dir = tmp_path / "data dir"
+    workspace = tmp_path / "workspace dir"
+    workspace.mkdir()
+    desktop_dir = tmp_path / "desktop dir"
+    applications_dir = tmp_path / "applications dir"
+    env = _clean_env(tmp_path)
+    script = repo_copy / "scripts" / "install_bridge.sh"
+
+    installed = subprocess.run(
+        [
+            str(script),
+            "install",
+            "--bin-dir",
+            str(bin_dir),
+            "--data-dir",
+            str(data_dir),
+            "--workspace",
+            str(workspace),
+            "--desktop",
+            "--desktop-dir",
+            str(desktop_dir),
+            "--applications-dir",
+            str(applications_dir),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert installed.returncode == 0, installed.stderr
+    payload = json.loads(installed.stdout)
+    launcher = Path(payload["launcher"]).resolve()
+    desktop_file = desktop_dir / "TIM-MCP-Bridge.desktop"
+    applications_file = applications_dir / "tim-mcp-bridge.desktop"
+    assert desktop_file.is_file() and os.access(desktop_file, os.X_OK)
+    assert applications_file.is_file() and os.access(applications_file, os.X_OK)
+    content = desktop_file.read_text(encoding="utf-8")
+    assert f'"{launcher}"' in content
+    assert "--doctor" in content
+    assert "Categories=Development;" in content
+    state = json.loads((data_dir / ".install_state.json").read_text(encoding="utf-8"))
+    assert state["install"]["desktop"]["desktop_file"] == str(desktop_file.resolve())
+    assert state["install"]["desktop"]["applications_file"] == str(applications_file.resolve())
+
+    status = subprocess.run(
+        [str(script), "status", "--data-dir", str(data_dir)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)
+    assert status_payload["desktop"]["desktop_exists"] is True
+    assert status_payload["desktop"]["applications_exists"] is True
+
+    desktop_file.write_text("stale\n", encoding="utf-8")
+    updated = subprocess.run(
+        [str(script), "update", "--data-dir", str(data_dir)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert updated.returncode == 0, updated.stderr
+    updated_payload = json.loads(updated.stdout)
+    assert f'"{Path(updated_payload["launcher"]).resolve()}"' in desktop_file.read_text(encoding="utf-8")
+    assert updated_payload["desktop"]["desktop_file"] == str(desktop_file.resolve())
+
+    audit = data_dir / "audit.jsonl"
+    audit.write_text('{"keep":true}\n', encoding="utf-8")
+    uninstalled = subprocess.run(
+        [str(script), "uninstall", "--data-dir", str(data_dir)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert uninstalled.returncode == 0, uninstalled.stderr
+    uninstalled_payload = json.loads(uninstalled.stdout)
+    assert uninstalled_payload["ok"] is True
+    assert uninstalled_payload["uninstalled"] is True
+    assert not launcher.exists()
+    assert not desktop_file.exists()
+    assert not applications_file.exists()
+    assert audit.is_file()
+    state_after = json.loads((data_dir / ".install_state.json").read_text(encoding="utf-8"))
+    assert state_after["install"] is None
+
+
+def test_uninstall_purge_data_removes_state_directory(tmp_path: Path) -> None:
+    data_dir = tmp_path / "purge data"
+    bin_dir = tmp_path / "purge bin"
+    workspace = tmp_path / "purge workspace"
+    workspace.mkdir()
+    install_launcher(
+        repo_root=REPO_ROOT,
+        bin_dir=bin_dir,
+        data_dir=data_dir,
+        workspace=workspace,
+    )
+    marker = data_dir / "memory.db"
+    marker.write_bytes(b"state")
+    report = uninstall_launcher(data_dir=data_dir, purge_data=True)
+    assert report["ok"] is True
+    assert report["data_removed"] is True
+    assert not data_dir.exists()
+    assert not (bin_dir / "tim-mcp-bridge").exists()
 
 
 def test_install_function_with_legacy_data_installs_and_migrates(

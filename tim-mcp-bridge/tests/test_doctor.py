@@ -79,8 +79,10 @@ def test_doctor_reports_ok_without_creating_state_from_another_cwd(tmp_path: Pat
     assert report["doctor"] is True
     assert report["writes_performed"] is False
     checks = {item["name"]: item for item in report["checks"]}
-    assert set(checks) == {"launcher", "python", "mcp_sdk", "workspace", "state_paths"}
+    assert set(checks) == {"launcher", "python", "mcp_sdk", "workspace", "sandbox", "state_paths"}
     assert all(item["ok"] for item in checks.values())
+    assert report["sandbox"]["ok"] is True
+    assert report["sandbox"]["backend"] == "bwrap"
     assert report["python"]["supported"] is True
     assert report["mcp_sdk"]["importable"] is True
     assert report["mcp_sdk"]["version"]
@@ -147,6 +149,59 @@ def test_doctor_works_from_path_with_spaces_and_symlink(tmp_path: Path) -> None:
     assert linked_report["workspace"]["path"] == str(workspace.resolve())
     assert not state_dir.exists()
     assert not (repo_copy / "data").exists()
+
+
+def test_doctor_validates_project_config_without_writing_state(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    app = workspace / "app"
+    app.mkdir(parents=True)
+    config = workspace / "project.json"
+    config.write_text(
+        json.dumps({"project_root": "app", "tasks": {"check": {"argv": ["/bin/true"]}}}),
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state not yet"
+
+    result = _run(
+        LAUNCHER,
+        "--doctor",
+        cwd=tmp_path,
+        env_overrides={
+            "BRIDGE_WORKSPACE": str(workspace),
+            "BRIDGE_DATA_DIR": str(state_dir),
+            "BRIDGE_PROJECT_CONFIG": str(config),
+        },
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    report = json.loads(result.stdout)
+    assert report["ok"] is True
+    assert report["writes_performed"] is False
+    assert report["project_config"]["valid"] is True
+    assert report["project_config"]["project_root"] == str(app.resolve())
+    assert report["project_config"]["tasks"] == ["check"]
+    assert not state_dir.exists()
+
+    bad = workspace / "bad-project.json"
+    bad.write_text(
+        json.dumps({"project_root": str(tmp_path.parent), "tasks": {}}),
+        encoding="utf-8",
+    )
+    failed = _run(
+        LAUNCHER,
+        "--doctor",
+        cwd=tmp_path,
+        env_overrides={
+            "BRIDGE_WORKSPACE": str(workspace),
+            "BRIDGE_DATA_DIR": str(state_dir),
+            "BRIDGE_PROJECT_CONFIG": str(bad),
+        },
+    )
+    assert failed.returncode == 1
+    failed_report = json.loads(failed.stdout)
+    failed_checks = {item["name"]: item for item in failed_report["checks"]}
+    assert failed_checks["project_config"]["ok"] is False
+    assert failed_report["project_config"]["valid"] is False
+    assert not state_dir.exists()
 
 
 def test_doctor_reports_missing_workspace_and_bad_state_without_side_effects(

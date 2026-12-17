@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Install bridge dependencies
+        run: |
+          python3 -m venv tim-mcp-bridge/.venv
+          tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.txt
+      - name: Install IDE dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r requirements-ide.txt
+      - name: Run IDE tests
+        run: .venv/bin/python -m pytest tests/ide_server -q
+      - name: Run bridge tests
+        run: tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q

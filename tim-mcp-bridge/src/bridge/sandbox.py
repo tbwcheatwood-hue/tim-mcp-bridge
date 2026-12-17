@@ -25,6 +25,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -133,6 +134,68 @@ def sandbox_status(refresh: bool = False) -> dict[str, object]:
             }
     _STATUS_CACHE[mode] = dict(status)
     return dict(status)
+
+
+def probe_toolchain_sandbox() -> dict[str, object]:
+    """Run a tiny read-only sandbox probe with the bridge interpreter.
+
+    This verifies that bwrap can start and that the literal interpreter path
+    and its toolchain roots are visible in the sandbox. It creates no files.
+    """
+    status = sandbox_status(refresh=True)
+    info: dict[str, object] = dict(status)
+    info["interpreter"] = sys.executable
+    info["ok"] = False
+    binary = _bwrap_path()
+    if not status.get("available") or status.get("backend") != "bwrap" or binary is None:
+        info["detail"] = str(status.get("detail") or "bubblewrap unavailable")
+        return info
+    argv = [
+        binary,
+        "--die-with-parent",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--unshare-net",
+    ]
+    for path in _system_ro_paths():
+        _add_bind(argv, "--ro-bind", path)
+    argv.extend(["--dev", "/dev", "--proc", "/proc"])
+    for path in _toolchain_ro_paths():
+        _add_bind(argv, "--ro-bind", path)
+    argv.extend(
+        [
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/local/bin:/usr/bin:/bin",
+            "--",
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "print('ok')",
+        ]
+    )
+    try:
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=safe_child_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        info["detail"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return info
+    if completed.returncode == 0 and "ok" in (completed.stdout or ""):
+        info["ok"] = True
+        info["detail"] = "bubblewrap sandbox can run the bridge interpreter"
+    else:
+        detail = (completed.stderr or completed.stdout or "").strip()[:200]
+        info["detail"] = detail or f"sandbox probe exited {completed.returncode}"
+    return info
 
 
 def _system_ro_paths() -> list[Path]:
@@ -445,5 +508,6 @@ __all__ = [
     "SandboxCommand",
     "SandboxError",
     "prepare_command",
+    "probe_toolchain_sandbox",
     "sandbox_status",
 ]

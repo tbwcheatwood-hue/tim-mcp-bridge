@@ -21,7 +21,7 @@ at a temporary worktree or patch the installed v0.1.0 archive in place.
 | Install type | `command` to configure |
 | --- | --- |
 | GitHub / source checkout | `<checkout>/scripts/run_bridge.sh` |
-| Development checkout | `/home/livingroom/JAWBS/scripts/run_bridge.sh` |
+| Canonical checkout | `/home/livingroom/tim-mcp-bridge/github-main/scripts/run_bridge.sh` |
 | Installed v0.1.0 archive (compatibility reference) | `~/apps/tim-mcp-bridge/current/.venv/bin/tim-mcp-bridge` (or `current/.venv/bin/python -m bridge.server` with `cwd` set to `current`) |
 | New per-user install | `~/.local/bin/tim-mcp-bridge` (created by the per-user installer) |
 
@@ -29,9 +29,11 @@ The per-user installer places the stable launcher at
 `~/.local/bin/tim-mcp-bridge` and defaults `BRIDGE_DATA_DIR` to
 `${XDG_DATA_HOME:-~/.local/share}/tim-mcp-bridge`, so user data does not live
 inside the source checkout. Refresh that launcher after pulling changes with
-`scripts/install_bridge.sh update`. The checkout launchers use the checkout's
-own `tim-mcp-bridge/.venv` interpreter and `BRIDGE_DATA_DIR` defaults to
-`<workspace>/data` unless you set it.
+`scripts/install_bridge.sh update`. Add `--desktop` to `install` or `update` to
+create or refresh the desktop and application-menu shortcut. The checkout
+launchers use the checkout's own `tim-mcp-bridge/.venv` interpreter and
+default `BRIDGE_DATA_DIR` to `${XDG_DATA_HOME:-~/.local/share}/tim-mcp-bridge`
+unless you set it.
 
 ## Example configuration
 
@@ -112,8 +114,8 @@ BRIDGE_DATA_DIR=/tmp/tim-bridge-state \
 ```
 
 For the per-user install use `~/.local/bin/tim-mcp-bridge --doctor` and point
-`--server ~/.local/bin/tim-mcp-bridge` at the probe for the same check. The
-doctor also verifies the installed launcher when `--installed-launcher` or
-install metadata is present. A `RESULT: handshake, discovery and every call
-succeeded` line is the proof that the configured launcher spoke MCP; a client
-badge alone is not.
+`--server ~/.local/bin/tim-mcp-bridge` at the probe for the same check. The doctor also checks the bubblewrap sandbox probe, validates
+`BRIDGE_PROJECT_CONFIG` when set, and verifies the installed launcher when
+`--installed-launcher` or install metadata is present. A `RESULT: handshake,
+discovery and every call succeeded` line is the proof that the configured
+launcher spoke MCP; a client badge alone is not.

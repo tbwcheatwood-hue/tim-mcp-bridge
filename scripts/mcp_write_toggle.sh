@@ -12,17 +12,22 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORKSPACE="${BRIDGE_WORKSPACE:-/home/livingroom/JAWBS}"
 AGENTS="$HOME/.agents/mcp.json"
+ANTIGRAVITY="$HOME/.gemini/config/mcp_config.json"
 SCOPE="${BRIDGE_WRITE_ALLOW:-mcp-integration-test}"
 ACTION="${1:-status}"
 
 stamp() { date +%Y%m%d-%H%M%S; }
 
 show() {
-  python3 - "$AGENTS" "$SCOPE" <<'PY'
+  python3 - "$AGENTS" "$ANTIGRAVITY" "$SCOPE" <<'PY'
 import json, sys
-agents, scope = sys.argv[1:3]
-for label, path in (("Freebuff (~/.agents/mcp.json)", agents),):
+agents, antigravity, scope = sys.argv[1:4]
+for label, path in (
+    ("Freebuff (~/.agents/mcp.json)", agents),
+    ("Antigravity (~/.gemini/config/mcp_config.json)", antigravity),
+):
     try:
         cfg = json.load(open(path))
     except Exception as exc:
@@ -47,11 +52,11 @@ PY
 
 set_read_only() {
   local value="$1"
-  python3 - "$AGENTS" "$SCOPE" "$value" <<'PY'
+  python3 - "$AGENTS" "$ANTIGRAVITY" "$SCOPE" "$value" <<'PY'
 import json, os, shutil, sys, time
-agents, scope, value = sys.argv[1:4]
+agents, antigravity, scope, value = sys.argv[1:5]
 stamp = time.strftime("%Y%m%d-%H%M%S")
-for path in (agents,):
+for path in (agents, antigravity):
     try:
         cfg = json.load(open(path))
     except Exception as exc:
@@ -81,7 +86,7 @@ case "$ACTION" in
     set_read_only true
     echo
     echo "Prepared for controlled writes. Writes remain OFF."
-    echo "Disposable target: $ROOT/$SCOPE"
+    echo "Disposable target: $WORKSPACE/$SCOPE"
     echo "To activate later (explicit authorization required):"
     echo "  ./scripts/mcp_write_toggle.sh enable --i-authorize"
     ;;
@@ -90,8 +95,8 @@ case "$ACTION" in
       cat >&2 <<EOF
 Refusing to enable writes without explicit authorization.
 
-This lets Freebuff create and modify files inside:
-  $ROOT/$SCOPE
+This lets Antigravity and Freebuff create and modify files inside:
+  $WORKSPACE/$SCOPE
 
 Re-run with the authorization flag if that is what you want:
   ./scripts/mcp_write_toggle.sh enable --i-authorize
@@ -102,14 +107,14 @@ EOF
     echo
     echo "Writes ENABLED, still limited to project: $SCOPE"
     echo "Every write/execute call also needs approve=true."
-    echo "Restart Freebuff (quit and reopen) so it re-spawns the bridge."
+    echo "Restart Antigravity and Freebuff (quit and reopen) so they re-spawn the bridge."
     echo "Undo with: ./scripts/mcp_write_toggle.sh disable"
     ;;
   disable)
     set_read_only true
     echo
     echo "Writes DISABLED. The bridge is read-only again."
-    echo "Restart Freebuff so it re-spawns the bridge."
+    echo "Restart Antigravity and Freebuff so they re-spawn the bridge."
     ;;
   *)
     echo "usage: $0 {status|prepare|enable --i-authorize|disable}" >&2

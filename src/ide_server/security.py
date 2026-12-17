@@ -7,13 +7,15 @@ be used to read or write host files.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-PROTECTED_DIRS = frozenset({".git"})
-PROTECTED_FILE_NAMES = frozenset({".env"})
+PROTECTED_DIRS = frozenset({".git", ".secrets"})
+PROTECTED_FILE_NAMES = frozenset({".env", "bridge_oauth.json", "bridge-http.env"})
 ENV_TEMPLATE_SUFFIXES = frozenset({"example", "sample", "template"})
 PATH_TRAVERSAL_RE = re.compile(r"(^|[\\/])\.\.([\\/]|$)")
 
@@ -28,7 +30,10 @@ class PathPolicyError(ValueError):
 
 SECRET_KEY_RE = re.compile(
     r"(api[_-]?key|apikey|authorization|bearer|token|secret|password|passwd|"
-    r"credential|session[_-]?cookie|x-goog-api-key|x-gemini-api-key)",
+    r"credential|session[_-]?cookie|x-goog-api-key|x-gemini-api-key|"
+    r"prompt|content|value|replacement|text|diff|patch|query|sql|cmd|command|"
+    r"stdout|stderr|python_script|script|new_body|raw_text|expression|"
+    r"observations|payload|snippet)",
     re.IGNORECASE,
 )
 SECRET_VALUE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -118,6 +123,52 @@ def resolve_repo_path(root: Path, raw: str) -> Path:
             "resolved path escapes the repository root (symlink denied)", "PATH_OUTSIDE_ROOT"
         )
     return resolved
+
+
+def is_allowed_local_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Allow loopback, RFC1918 private ranges and Tailscale CGNAT only."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if (
+        address.is_unspecified
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+    ):
+        return False
+    if address.is_loopback:
+        return True
+    if isinstance(address, ipaddress.IPv4Address):
+        networks = (
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("100.64.0.0/10"),
+        )
+        return any(address in network for network in networks)
+    return address in ipaddress.ip_network("fc00::/7")
+
+
+def ssrf_host_allowed(host: str) -> bool:
+    """Return True only when ``host`` resolves exclusively to allowed local ranges."""
+    text = (host or "").strip().strip("[]").lower()
+    if not text:
+        return False
+    try:
+        return is_allowed_local_ip(ipaddress.ip_address(text))
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(text, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    resolved: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        try:
+            resolved.append(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]))
+        except ValueError:
+            continue
+    return bool(resolved) and all(is_allowed_local_ip(item) for item in resolved)
 
 
 def loopback_hostname(host_header: str) -> str | None:

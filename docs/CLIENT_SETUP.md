@@ -9,7 +9,7 @@ API key, orchestration app or HTTP endpoint is required.
 | Install type | Launcher |
 | --- | --- |
 | GitHub / source checkout | `<checkout>/scripts/run_bridge.sh` |
-| Development checkout | `/home/livingroom/JAWBS/scripts/run_bridge.sh` (read-only development copy; do not edit its uncommitted work) |
+| Canonical checkout | `/home/livingroom/tim-mcp-bridge/github-main/scripts/run_bridge.sh` |
 | New per-user install | `~/.local/bin/tim-mcp-bridge` (created by `scripts/install_bridge.sh install`) |
 | v0.1.0 archive (reference only) | `~/apps/tim-mcp-bridge/current/.venv/bin/tim-mcp-bridge` (never patched in place) |
 
@@ -50,7 +50,7 @@ disposable client at a temp workspace and temp state instead.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BRIDGE_WORKSPACE` | checkout/workspace root | The only tree the bridge may access. |
-| `BRIDGE_DATA_DIR` | `<workspace>/data` or per-user dir | Audit, runs, undo records and sandbox scratch live here. |
+| `BRIDGE_DATA_DIR` | `~/.local/share/tim-mcp-bridge` | Audit, runs, undo records and sandbox scratch live here. |
 | `BRIDGE_READ_ONLY` | `true` | Read-only default. `false` enables coding mode. |
 | `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | Comma-separated top-level project names the bridge may modify. |
 | `BRIDGE_ALLOWED_OPERATIONS` | empty | Comma-separated named build operations allowed in coding mode, e.g. `lint,format_check,type_check,test,build,package,preview`. |
@@ -84,12 +84,14 @@ BRIDGE_DATA_DIR=/tmp/bridge-task-state \
   /absolute/path/to/tim-mcp-bridge/scripts/run_bridge.sh --doctor
 ```
 
-The doctor verifies the launcher, Python version, MCP SDK, workspace and state
-path parents, prints one JSON report to stdout and exits `0` only when every
-check passes. It never writes state. If per-user install metadata exists in the
-state directory, or `--installed-launcher` is passed, it also checks that the
-installed launcher exists, is executable and passes a no-write `--doctor`
-check. The per-user launcher supports the same flag.
+The doctor verifies the launcher, Python version, MCP SDK, workspace, a
+read-only bubblewrap probe of the bridge interpreter, and state path parents.
+If `BRIDGE_PROJECT_CONFIG` is set, it validates that config without writing
+state. It prints one JSON report to stdout and exits `0` only when every check
+passes. If per-user install metadata exists in the state directory, or
+`--installed-launcher` is passed, it also checks that the installed launcher
+exists, is executable and passes a no-write `--doctor` check. The per-user
+launcher supports the same flag.
 
 ## Real stdio smoke check with disposable state
 

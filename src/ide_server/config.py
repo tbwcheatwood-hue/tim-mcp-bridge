@@ -86,12 +86,13 @@ class Settings:
             raise ConfigError("work_dir must resolve inside the repository")
         object.__setattr__(self, "work_dir", work_dir)
 
+        explicit_bridge_cwd = self.bridge_cwd is not None
         bridge_cwd = (
             Path(self.bridge_cwd).expanduser().resolve()
-            if self.bridge_cwd is not None
+            if explicit_bridge_cwd
             else work_path
         )
-        if not bridge_cwd.is_relative_to(root):
+        if not explicit_bridge_cwd and not bridge_cwd.is_relative_to(root):
             raise ConfigError("bridge cwd must resolve inside the repository")
         object.__setattr__(self, "bridge_cwd", bridge_cwd)
 
@@ -102,13 +103,14 @@ class Settings:
         )
         object.__setattr__(self, "bridge_python", bridge_python)
 
+        explicit_db_path = self.db_path is not None
         db_path = (
             Path(self.db_path).expanduser()
-            if self.db_path is not None
+            if explicit_db_path
             else root / "data" / "mcp_ide_memory.db"
         )
         db_path = db_path.resolve() if db_path.is_absolute() else (root / db_path).resolve()
-        if not db_path.is_relative_to(root):
+        if not explicit_db_path and not db_path.is_relative_to(root):
             raise ConfigError("db_path must resolve inside the repository")
         object.__setattr__(self, "db_path", db_path)
 
@@ -134,12 +136,14 @@ class Settings:
 def load_settings() -> Settings:
     """Build settings from environment variables (secrets stay in memory only)."""
     root = Path(os.environ.get("IDE_REPO_ROOT", PROJECT_ROOT)).expanduser()
+    bridge_dir = os.environ.get("IDE_BRIDGE_DIR", "").strip()
     return Settings(
         repo_root=root,
         work_dir=os.environ.get("IDE_WORK_DIR", DEFAULT_WORK_DIR),
         host=os.environ.get("IDE_HOST", "127.0.0.1"),
         port=_parse_int("IDE_PORT", 8787, 1, 65535),
         db_path=Path(os.environ["IDE_DB_PATH"]) if os.environ.get("IDE_DB_PATH") else None,
+        bridge_cwd=Path(bridge_dir).expanduser() if bridge_dir else None,
         read_only=_parse_bool("IDE_READ_ONLY", True),
         kill_switch=_parse_bool("IDE_KILL_SWITCH", False),
         memory_propose_enabled=_parse_bool("BRIDGE_MEMORY_PROPOSE_ENABLED", False),

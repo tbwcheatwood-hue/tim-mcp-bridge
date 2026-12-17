@@ -97,21 +97,21 @@ build workflow, adapters and permissions.
 | `BRIDGE_ALLOWED_OPERATIONS` | empty | comma-separated named build operations allowed in coding mode |
 | `BRIDGE_MCP_IMPORTS_CONFIG` | unset | operator-approved imported MCP server/tool config |
 | `BRIDGE_ADAPTERS_FILE` | unset | optional declarative language/build adapter recipes |
-| `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see; in project-config mode it must contain `project_root` |
+| `BRIDGE_WORKSPACE` | `/home/livingroom/JAWBS` (checkout root if absent) | the only tree the bridge can see; in project-config mode it must contain `project_root` |
 | `BRIDGE_PROJECT_CONFIG` | unset | operator JSON selecting one project root and approved named tasks |
 | `BRIDGE_IDE_URL` | `http://127.0.0.1:8787` | IDE backend probed by `ide_status` |
 
-Every allow and deny is appended to `data/bridge_audit.jsonl`; task results are
-kept in `data/bridge_runs.jsonl`. `.env`, `.git`, `.venv`, `node_modules` and key
+Every allow and deny is appended to `$BRIDGE_DATA_DIR/bridge_audit.jsonl`; task results are
+kept in `$BRIDGE_DATA_DIR/bridge_runs.jsonl`. `.env`, `.git`, `.venv`, `node_modules` and key
 material are never readable, and `service_status` only probes loopback.
 
 ## Project-scoped chess workflow
 
 Set `BRIDGE_PROJECT_CONFIG` to an operator-owned JSON file to scope the bridge to
-one project root with a fixed list of approved tasks. The client still spawns
-`/home/livingroom/JAWBS/scripts/run_bridge.sh` or the installed per-user
-launcher. The launcher keeps ownership of `PYTHONPATH` and the bridge policy
-defaults. The operator supplies the chess root, the approved tasks and the write
+one project root with a fixed list of approved tasks. The client still spawns the installed per-user launcher
+`~/.local/bin/tim-mcp-bridge` or the checkout launcher
+`/home/livingroom/tim-mcp-bridge/github-main/scripts/run_bridge.sh`. The
+launcher keeps ownership of `PYTHONPATH` and the bridge policy defaults. The operator supplies the chess root, the approved tasks and the write
 switch.
 
 Example config at `/path/to/chess-parent/bridge-config.json`:
@@ -151,7 +151,7 @@ BRIDGE_WORKSPACE=/path/to/chess-parent \
 BRIDGE_PROJECT_CONFIG=/path/to/chess-parent/bridge-config.json \
 BRIDGE_READ_ONLY=false \
 BRIDGE_DATA_DIR=/path/to/chess-parent/data \
-/home/livingroom/JAWBS/scripts/run_bridge.sh
+/home/livingroom/tim-mcp-bridge/github-main/scripts/run_bridge.sh
 ```
 
 The task contract is fixed by the operator config: each task has an `argv`

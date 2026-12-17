@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_LAUNCHER_NAME = "tim-mcp-bridge"
+DESKTOP_ENTRY_NAME = "TIM-MCP-Bridge.desktop"
+APPLICATIONS_ENTRY_NAME = "tim-mcp-bridge.desktop"
 STATE_FILE = ".install_state.json"
 BACKUPS_DIR = ".backups"
 STATE_FILES = ("memory.db", "memory.db-wal", "memory.db-shm", "audit.jsonl")
@@ -66,6 +68,22 @@ def default_data_dir() -> Path:
     xdg = os.environ.get("XDG_DATA_HOME")
     base = Path(xdg).expanduser() if xdg and xdg.strip() else Path.home() / ".local" / "share"
     return base / "tim-mcp-bridge"
+
+
+def default_desktop_dir() -> Path:
+    raw = os.environ.get("BRIDGE_DESKTOP_DIR")
+    if raw and raw.strip():
+        return Path(raw).expanduser()
+    return Path.home() / "Desktop"
+
+
+def default_applications_dir() -> Path:
+    raw = os.environ.get("BRIDGE_APPLICATIONS_DIR")
+    if raw and raw.strip():
+        return Path(raw).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg and xdg.strip() else Path.home() / ".local" / "share"
+    return base / "applications"
 
 
 def _repo_root_from_module() -> Path:
@@ -147,6 +165,59 @@ def build_launcher(
         ]
     )
     return "\n".join(lines)
+
+
+def _desktop_exec_arg(value: str) -> str:
+    reserved = set(' \t\n"\'\\><~|&;$*?#()`')
+    if value and not any(ch in reserved for ch in value):
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def build_desktop_entry(launcher: Path) -> str:
+    """Build the desktop and application-menu launcher entry."""
+    exec_line = (
+        'xterm -hold -title "TIM MCP Bridge" -e '
+        + _desktop_exec_arg(str(launcher))
+        + " --doctor"
+    )
+    return "\n".join(
+        [
+            "[Desktop Entry]",
+            "Version=1.0",
+            "Type=Application",
+            "Name=TIM MCP Bridge",
+            "GenericName=MCP Bridge Launcher",
+            "Comment=Check the local stdio MCP bridge launcher",
+            f"Exec={exec_line}",
+            f"TryExec={launcher}",
+            "Icon=utilities-terminal",
+            "Terminal=false",
+            "Categories=Development;",
+            "Keywords=mcp;bridge;tim;launcher;doctor;",
+            "StartupNotify=false",
+            "",
+        ]
+    )
+
+
+def _write_desktop_entries(
+    launcher: Path,
+    desktop_dir: Path,
+    applications_dir: Path,
+) -> dict[str, str]:
+    content = build_desktop_entry(launcher)
+    desktop_file = desktop_dir / DESKTOP_ENTRY_NAME
+    applications_file = applications_dir / APPLICATIONS_ENTRY_NAME
+    _atomic_write_executable(desktop_file, content)
+    _atomic_write_executable(applications_file, content)
+    return {
+        "desktop_dir": str(desktop_dir.resolve()),
+        "applications_dir": str(applications_dir.resolve()),
+        "desktop_file": str(desktop_file.resolve()),
+        "applications_file": str(applications_file.resolve()),
+    }
 
 
 def _atomic_write_executable(path: Path, content: str) -> None:
@@ -519,6 +590,9 @@ def install_launcher(
     workspace: Path | None = None,
     launcher_name: str = DEFAULT_LAUNCHER_NAME,
     legacy_data: Path | None = None,
+    desktop: bool = False,
+    desktop_dir: Path | None = None,
+    applications_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Install the per-user launcher and optionally migrate legacy state."""
     repo = Path(repo_root).expanduser().resolve() if repo_root else _repo_root_from_module()
@@ -544,8 +618,22 @@ def install_launcher(
     content = build_launcher(run_bridge, data.resolve(), workspace=ws)
     _atomic_write_executable(launcher_path, content)
 
+    desktop_info: dict[str, str] | None = None
+    if desktop or desktop_dir is not None or applications_dir is not None:
+        resolved_desktop = (
+            Path(desktop_dir).expanduser() if desktop_dir is not None else default_desktop_dir()
+        )
+        resolved_applications = (
+            Path(applications_dir).expanduser()
+            if applications_dir is not None
+            else default_applications_dir()
+        )
+        desktop_info = _write_desktop_entries(
+            launcher_path.resolve(), resolved_desktop, resolved_applications
+        )
+
     state = _load_state(data)
-    state["install"] = {
+    install_info: dict[str, Any] = {
         "launcher": str(launcher_path.resolve()),
         "bin_dir": str(bins.resolve()),
         "data_dir": str(data.resolve()),
@@ -554,6 +642,9 @@ def install_launcher(
         "run_bridge": str(run_bridge),
         "installed_at": datetime.now(UTC).isoformat(),
     }
+    if desktop_info is not None:
+        install_info["desktop"] = desktop_info
+    state["install"] = install_info
     _write_state(data, state)
 
     report: dict[str, Any] = {
@@ -565,6 +656,8 @@ def install_launcher(
         "repo_root": str(repo),
         "run_bridge": str(run_bridge),
     }
+    if desktop_info is not None:
+        report["desktop"] = desktop_info
     if legacy_data is not None:
         report["migration"] = migrate_legacy_state(legacy_data, data)
     return report
@@ -577,6 +670,9 @@ def update_launcher(
     data_dir: Path | None = None,
     workspace: Path | None = None,
     launcher_name: str | None = None,
+    desktop: bool = False,
+    desktop_dir: Path | None = None,
+    applications_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Refresh an existing per-user launcher and metadata without touching state."""
     data = Path(data_dir).expanduser() if data_dir is not None else default_data_dir()
@@ -604,12 +700,33 @@ def update_launcher(
             raise InstallError(
                 f"existing workspace directory not found: {ws}; pass --workspace to update"
             )
+    existing_desktop = existing.get("desktop")
+    existing_desktop_info = existing_desktop if isinstance(existing_desktop, dict) else None
+    keep_desktop = bool(
+        desktop
+        or desktop_dir is not None
+        or applications_dir is not None
+        or existing_desktop_info is not None
+    )
+    resolved_desktop = desktop_dir
+    if resolved_desktop is None and existing_desktop_info is not None:
+        old_desktop_dir = existing_desktop_info.get("desktop_dir")
+        if isinstance(old_desktop_dir, str) and old_desktop_dir:
+            resolved_desktop = Path(old_desktop_dir)
+    resolved_applications = applications_dir
+    if resolved_applications is None and existing_desktop_info is not None:
+        old_applications_dir = existing_desktop_info.get("applications_dir")
+        if isinstance(old_applications_dir, str) and old_applications_dir:
+            resolved_applications = Path(old_applications_dir)
     report = install_launcher(
         repo_root=repo_root,
         bin_dir=bins,
         data_dir=data,
         workspace=ws,
         launcher_name=name,
+        desktop=keep_desktop,
+        desktop_dir=resolved_desktop,
+        applications_dir=resolved_applications,
     )
     updated = _load_state(data)
     install_info = updated.get("install")
@@ -633,6 +750,53 @@ def update_launcher(
     return result
 
 
+def uninstall_launcher(
+    *,
+    data_dir: Path | None = None,
+    purge_data: bool = False,
+) -> dict[str, Any]:
+    """Remove the installed launcher and desktop entries; keep state unless asked."""
+    data = Path(data_dir).expanduser().resolve() if data_dir is not None else default_data_dir().resolve()
+    if purge_data and data in {Path("/"), Path.home().resolve()}:
+        raise InstallError(f"refusing to purge unsafe data directory: {data}")
+    state = _load_state(data) if data.is_dir() else _default_state()
+    existing = state.get("install")
+    if not isinstance(existing, dict):
+        raise InstallError(f"no existing per-user install metadata in {data}")
+    removed: list[str] = []
+    launcher = existing.get("launcher")
+    if isinstance(launcher, str) and launcher:
+        path = Path(launcher)
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+            removed.append(str(path))
+    desktop_info = existing.get("desktop")
+    if isinstance(desktop_info, dict):
+        for key in ("desktop_file", "applications_file"):
+            value = desktop_info.get(key)
+            if isinstance(value, str) and value:
+                path = Path(value)
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+                    removed.append(str(path))
+    data_removed = False
+    if purge_data:
+        if data.exists():
+            shutil.rmtree(data)
+            data_removed = True
+    else:
+        state["install"] = None
+        if data.is_dir():
+            _write_state(data, state)
+    return {
+        "ok": True,
+        "uninstalled": True,
+        "data_dir": str(data),
+        "removed": sorted(removed),
+        "data_removed": data_removed,
+    }
+
+
 def state_status(data_dir: Path | None = None) -> dict[str, Any]:
     """Return a non-mutating report of the per-user install and migration state."""
     data = Path(data_dir).expanduser() if data_dir else default_data_dir()
@@ -644,6 +808,17 @@ def state_status(data_dir: Path | None = None) -> dict[str, Any]:
             if path.is_file():
                 files[name] = {"bytes": path.stat().st_size, "sha256": _sha256(path)}
     state = _load_state(data) if exists else _default_state()
+    install_info = state.get("install")
+    desktop_status: dict[str, Any] | None = None
+    if isinstance(install_info, dict) and isinstance(install_info.get("desktop"), dict):
+        desktop_meta = install_info["desktop"]
+        desktop_status = dict(desktop_meta)
+        for key, path_key in (
+            ("desktop_exists", "desktop_file"),
+            ("applications_exists", "applications_file"),
+        ):
+            value = desktop_meta.get(path_key)
+            desktop_status[key] = bool(isinstance(value, str) and value and Path(value).is_file())
     backups: list[str] = []
     backup_root = data / BACKUPS_DIR
     if backup_root.is_dir():
@@ -656,7 +831,8 @@ def state_status(data_dir: Path | None = None) -> dict[str, Any]:
         "exists": exists,
         "files": files,
         "backups": backups,
-        "install": state.get("install"),
+        "install": install_info,
+        "desktop": desktop_status,
         "migrations": state.get("migrations", []),
     }
 
@@ -679,6 +855,15 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional v0.1.0 data directory to copy into the new data directory",
     )
+    inst.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Create desktop and application-menu shortcuts for the launcher",
+    )
+    inst.add_argument("--desktop-dir", type=Path, default=None, help="Desktop shortcut directory")
+    inst.add_argument(
+        "--applications-dir", type=Path, default=None, help="Application-menu entry directory"
+    )
 
     upd = sub.add_parser("update", help="Refresh an existing per-user launcher")
     upd.add_argument("--repo-root", type=Path, default=None, help="Bridge repository root")
@@ -686,6 +871,23 @@ def _build_parser() -> argparse.ArgumentParser:
     upd.add_argument("--data-dir", type=Path, default=None, help="Per-user data directory")
     upd.add_argument("--workspace", type=Path, default=None, help="Default workspace root")
     upd.add_argument("--launcher-name", default=None)
+    upd.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Create or refresh desktop and application-menu shortcuts",
+    )
+    upd.add_argument("--desktop-dir", type=Path, default=None, help="Desktop shortcut directory")
+    upd.add_argument(
+        "--applications-dir", type=Path, default=None, help="Application-menu entry directory"
+    )
+
+    un = sub.add_parser("uninstall", help="Remove the per-user launcher and shortcuts")
+    un.add_argument("--data-dir", type=Path, default=None, help="Per-user data directory")
+    un.add_argument(
+        "--purge-data",
+        action="store_true",
+        help="Also delete the per-user data directory and its state",
+    )
 
     mig = sub.add_parser("migrate", help="Copy v0.1.0 state into the per-user data directory")
     mig.add_argument("--legacy-data", type=Path, required=True)
@@ -712,6 +914,9 @@ def main(argv: list[str] | None = None) -> int:
                 workspace=args.workspace,
                 launcher_name=args.launcher_name,
                 legacy_data=args.legacy_data,
+                desktop=args.desktop,
+                desktop_dir=args.desktop_dir,
+                applications_dir=args.applications_dir,
             )
         elif args.command == "update":
             report = update_launcher(
@@ -720,6 +925,14 @@ def main(argv: list[str] | None = None) -> int:
                 data_dir=args.data_dir,
                 workspace=args.workspace,
                 launcher_name=args.launcher_name,
+                desktop=args.desktop,
+                desktop_dir=args.desktop_dir,
+                applications_dir=args.applications_dir,
+            )
+        elif args.command == "uninstall":
+            report = uninstall_launcher(
+                data_dir=args.data_dir,
+                purge_data=args.purge_data,
             )
         elif args.command == "migrate":
             target = args.data_dir if args.data_dir is not None else default_data_dir()

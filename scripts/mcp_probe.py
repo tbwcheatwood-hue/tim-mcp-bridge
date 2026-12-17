@@ -504,10 +504,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _probe_env() -> dict[str, str]:
+    default_workspace = Path("/home/livingroom/JAWBS")
+    workspace = str(default_workspace) if default_workspace.is_dir() else str(ROOT)
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),
-        "BRIDGE_WORKSPACE": os.environ.get("BRIDGE_WORKSPACE", str(ROOT)),
+        "BRIDGE_WORKSPACE": os.environ.get("BRIDGE_WORKSPACE", workspace),
         "BRIDGE_READ_ONLY": os.environ.get("BRIDGE_READ_ONLY", "true"),
         "BRIDGE_WRITE_ALLOW": os.environ.get("BRIDGE_WRITE_ALLOW", "mcp-integration-test"),
     }

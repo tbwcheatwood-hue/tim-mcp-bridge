@@ -134,3 +134,12 @@ def test_mcp_unavailable_is_reported_not_faked(settings):
 
 def test_repo_root_matches_workspace():
     assert (REPO_ROOT / "tim_lab_mcp_ide.html").is_file()
+
+
+def test_workbench_escapes_memory_fields_and_removes_inline_proposal_handlers():
+    html = (REPO_ROOT / "tim_lab_mcp_ide.html").read_text(encoding="utf-8")
+    assert "${rec.id}" not in html
+    assert "${rec.namespace}" not in html
+    assert "onclick=\"resolveProposal('${item.id}'" not in html
+    assert "escapeHtml(rec.id)" in html
+    assert 'data-proposal="${escapeHtml(item.id)}"' in html

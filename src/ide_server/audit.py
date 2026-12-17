@@ -67,6 +67,31 @@ class AuditLog:
         except sqlite3.Error as exc:  # pragma: no cover - defensive
             print(f"audit write failed: {exc}", file=sys.stderr)
 
+    def record_tool_call(
+        self,
+        *,
+        tool: str,
+        tier: str,
+        verdict: str = "ALLOW",
+        actor: str = "operator",
+        details: Any = None,
+        simulated: bool = False,
+    ) -> None:
+        """Record one MCP tool call (allow or deny) with its permission tier."""
+        payload: dict[str, Any] = {"tool": tool, "tier": tier}
+        if isinstance(details, dict):
+            payload.update(details)
+        elif details is not None:
+            payload["detail"] = details
+        self.record(
+            actor=actor,
+            action=f"mcp.{tool}",
+            verdict=verdict,
+            details=payload,
+            origin="mcp_bridge",
+            simulated=simulated,
+        )
+
     def recent(self, *, limit: int = 100, verdict: str | None = None) -> list[dict[str, Any]]:
         bounded = max(1, min(int(limit), 500))
         sql = (

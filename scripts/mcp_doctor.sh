@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command health check for the Freebuff + IDE MCP setup.
+# One-command health check for the Antigravity + Freebuff + IDE MCP setup.
 #   ./scripts/mcp_doctor.sh
 # Exit codes: 0 everything healthy, 1 something needs attention.
 set -uo pipefail
@@ -12,7 +12,8 @@ bad()  { printf '  [FAIL]   %s\n' "$1"; fail=1; }
 info() { printf '  [info]   %s\n' "$1"; }
 
 echo "== Tim MCP setup check =="
-echo "workspace: $ROOT"
+echo "bridge repo: $ROOT"
+echo "workspace: ${BRIDGE_WORKSPACE:-/home/livingroom/JAWBS}"
 
 echo
 echo "-- bridge --"
@@ -81,6 +82,26 @@ else
 fi
 
 echo
+echo "-- Antigravity CLI (agy) --"
+AGY_BIN="${AGY_BIN:-$HOME/.gemini/bin/agy}"
+if [ -x "$AGY_BIN" ]; then
+  ok "agy $("$AGY_BIN" --version 2>/dev/null | head -1)"
+  if timeout 60 "$AGY_BIN" mcp list 2>&1 | grep -qE '^tim-bridge[[:space:]]+stdio[[:space:]]+enabled'; then
+    ok "Antigravity sees tim-bridge MCP server (enabled)"
+  else
+    bad "Antigravity has no enabled tim-bridge server (run: $AGY_BIN mcp list)"
+  fi
+  LAUNCHER="$(cd "$(dirname "$0")" && pwd)/antigravity-bridge"
+  if [ -x "$LAUNCHER" ]; then
+    ok "launcher: scripts/antigravity-bridge (13 read-only tools pre-approved)"
+  else
+    bad "scripts/antigravity-bridge is missing or not executable"
+  fi
+else
+  info "Antigravity CLI not installed at $AGY_BIN (optional)"
+fi
+
+echo
 echo "-- Freebuff --"
 if [ -f "$HOME/.agents/mcp.json" ]; then
   if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$HOME/.agents/mcp.json" 2>/dev/null; then
@@ -99,8 +120,13 @@ fi
 
 echo
 echo "-- recent bridge activity --"
-if [ -f "$ROOT/data/bridge_audit.jsonl" ]; then
-  tail -3 "$ROOT/data/bridge_audit.jsonl" | sed 's/^/           /'
+DEFAULT_DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tim-mcp-bridge"
+AUDIT_FILE="${BRIDGE_DATA_DIR:-$DEFAULT_DATA_DIR}/bridge_audit.jsonl"
+if [ ! -f "$AUDIT_FILE" ] && [ -f "$ROOT/data/bridge_audit.jsonl" ]; then
+  AUDIT_FILE="$ROOT/data/bridge_audit.jsonl"
+fi
+if [ -f "$AUDIT_FILE" ]; then
+  tail -3 "$AUDIT_FILE" | sed 's/^/           /'
 else
   info "no audit entries yet (nothing has called the bridge)"
 fi

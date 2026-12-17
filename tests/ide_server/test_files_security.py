@@ -61,6 +61,23 @@ def test_git_and_env_denied(client):
     assert env.json()["error"]["code"] == "PATH_PROTECTED"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".secrets/bridge-http.env",
+        "data/bridge_oauth.json",
+        "tim-mcp-bridge/data/bridge_oauth.json",
+    ],
+)
+def test_secret_store_paths_denied(client, repo: Path, path: str):
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("SECRET=1\n", encoding="utf-8")
+    response = client.get("/api/file", params={"path": path})
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["code"] == "PATH_PROTECTED"
+
+
 def test_symlink_escaping_root_denied(client, repo: Path, tmp_path: Path):
     outside = tmp_path / "outside"
     outside.mkdir()

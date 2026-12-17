@@ -282,6 +282,140 @@ def _default_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def load_project_config(path: Path, workspace_root: Path) -> dict[str, Any]:
+    """Validate an operator project config without creating or changing files."""
+    config_path = path.expanduser().resolve()
+    workspace_root = Path(workspace_root).expanduser().resolve()
+    if not config_path.is_file():
+        raise BridgeError(
+            f"project config is not a file: {config_path}", "PROJECT_CONFIG_MISSING"
+        )
+    try:
+        if config_path.stat().st_size > MAX_CONFIG_BYTES:
+            raise BridgeError(
+                f"project config exceeds {MAX_CONFIG_BYTES} bytes",
+                "PROJECT_CONFIG_INVALID",
+            )
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except BridgeError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise BridgeError(
+            f"cannot read project config: {exc}", "PROJECT_CONFIG_INVALID"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BridgeError("project config must be a JSON object", "PROJECT_CONFIG_INVALID")
+    unknown = set(data) - {"project_root", "tasks"}
+    if unknown:
+        raise BridgeError(
+            "unsupported project config keys: " + ", ".join(sorted(unknown)),
+            "PROJECT_CONFIG_INVALID",
+        )
+    raw_root = data.get("project_root")
+    if not isinstance(raw_root, str) or not raw_root.strip():
+        raise BridgeError(
+            "project config needs a non-empty project_root string",
+            "PROJECT_CONFIG_INVALID",
+        )
+    root_path = Path(raw_root).expanduser()
+    if not root_path.is_absolute():
+        root_path = config_path.parent / root_path
+    project_root = root_path.resolve()
+    if not project_root.is_dir():
+        raise BridgeError(
+            f"project_root is not a directory: {project_root}", "PROJECT_CONFIG_INVALID"
+        )
+    if not project_root.is_relative_to(workspace_root):
+        raise BridgeError(
+            "project_root must resolve inside BRIDGE_WORKSPACE",
+            "PROJECT_CONFIG_INVALID",
+        )
+
+    tasks_raw = data.get("tasks", {})
+    if not isinstance(tasks_raw, dict):
+        raise BridgeError("project config tasks must be an object", "PROJECT_CONFIG_INVALID")
+    configured: dict[str, dict[str, Any]] = {}
+    allowed_task_keys = {"argv", "cwd", "timeout_seconds", "kind", "description"}
+    for name, spec in tasks_raw.items():
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise BridgeError(
+                "task names must be non-empty strings without outer whitespace",
+                "PROJECT_CONFIG_INVALID",
+            )
+        if not isinstance(spec, dict):
+            raise BridgeError(f"task {name!r} must be an object", "PROJECT_CONFIG_INVALID")
+        bad_keys = set(spec) - allowed_task_keys
+        if bad_keys:
+            raise BridgeError(
+                f"task {name!r} has unsupported keys: " + ", ".join(sorted(bad_keys)),
+                "PROJECT_CONFIG_INVALID",
+            )
+        argv = spec.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(arg, str) and arg for arg in argv)
+        ):
+            raise BridgeError(
+                f"task {name!r} needs a non-empty argv list of strings",
+                "PROJECT_CONFIG_INVALID",
+            )
+        raw_cwd = spec.get("cwd", ".")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raise BridgeError(
+                f"task {name!r} cwd must be a non-empty string",
+                "PROJECT_CONFIG_INVALID",
+            )
+        cwd_path = Path(raw_cwd).expanduser()
+        if not cwd_path.is_absolute():
+            cwd_path = project_root / cwd_path
+        cwd = cwd_path.resolve()
+        if not cwd.is_relative_to(project_root):
+            raise BridgeError(
+                f"task {name!r} cwd escapes project_root", "PROJECT_CONFIG_INVALID"
+            )
+        if not cwd.is_dir():
+            raise BridgeError(
+                f"task {name!r} cwd is not a directory: {cwd}",
+                "PROJECT_CONFIG_INVALID",
+            )
+        timeout = spec.get("timeout_seconds", 120)
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            raise BridgeError(
+                f"task {name!r} timeout_seconds must be a positive number",
+                "PROJECT_CONFIG_INVALID",
+            )
+        timeout = max(1, min(int(timeout), MAX_TASK_SECONDS))
+        kind = spec.get("kind", "configured")
+        if not isinstance(kind, str) or not kind.strip():
+            raise BridgeError(
+                f"task {name!r} kind must be a non-empty string",
+                "PROJECT_CONFIG_INVALID",
+            )
+        description = spec.get("description", "")
+        if not isinstance(description, str):
+            raise BridgeError(
+                f"task {name!r} description must be a string",
+                "PROJECT_CONFIG_INVALID",
+            )
+        configured[name] = {
+            "kind": kind,
+            "argv": list(argv),
+            "cwd": cwd,
+            "timeout_seconds": timeout,
+            "description": description,
+        }
+    return {
+        "config_path": config_path,
+        "project_root": project_root,
+        "tasks": configured,
+    }
+
+
 class Workspace:
     """The only thing the bridge tools touch."""
 
@@ -353,136 +487,12 @@ class Workspace:
 
     def _load_project_config(self, path: Path) -> None:
         """Load the operator-owned project root and approved task list."""
-        config_path = path.expanduser().resolve()
-        if not config_path.is_file():
-            raise BridgeError(
-                f"project config is not a file: {config_path}", "PROJECT_CONFIG_MISSING"
-            )
-        try:
-            if config_path.stat().st_size > MAX_CONFIG_BYTES:
-                raise BridgeError(
-                    f"project config exceeds {MAX_CONFIG_BYTES} bytes",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            data = json.loads(config_path.read_text(encoding="utf-8"))
-        except BridgeError:
-            raise
-        except (OSError, ValueError) as exc:
-            raise BridgeError(
-                f"cannot read project config: {exc}", "PROJECT_CONFIG_INVALID"
-            ) from exc
-        if not isinstance(data, dict):
-            raise BridgeError("project config must be a JSON object", "PROJECT_CONFIG_INVALID")
-        unknown = set(data) - {"project_root", "tasks"}
-        if unknown:
-            raise BridgeError(
-                "unsupported project config keys: " + ", ".join(sorted(unknown)),
-                "PROJECT_CONFIG_INVALID",
-            )
-        raw_root = data.get("project_root")
-        if not isinstance(raw_root, str) or not raw_root.strip():
-            raise BridgeError(
-                "project config needs a non-empty project_root string",
-                "PROJECT_CONFIG_INVALID",
-            )
-        workspace_root = self.root
-        root_path = Path(raw_root).expanduser()
-        if not root_path.is_absolute():
-            root_path = config_path.parent / root_path
-        project_root = root_path.resolve()
-        if not project_root.is_dir():
-            raise BridgeError(
-                f"project_root is not a directory: {project_root}", "PROJECT_CONFIG_INVALID"
-            )
-        if not project_root.is_relative_to(workspace_root):
-            raise BridgeError(
-                "project_root must resolve inside BRIDGE_WORKSPACE",
-                "PROJECT_CONFIG_INVALID",
-            )
-
-        tasks_raw = data.get("tasks", {})
-        if not isinstance(tasks_raw, dict):
-            raise BridgeError("project config tasks must be an object", "PROJECT_CONFIG_INVALID")
-        configured: dict[str, dict[str, Any]] = {}
-        allowed_task_keys = {"argv", "cwd", "timeout_seconds", "kind", "description"}
-        for name, spec in tasks_raw.items():
-            if not isinstance(name, str) or not name.strip() or name != name.strip():
-                raise BridgeError(
-                    "task names must be non-empty strings without outer whitespace",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            if not isinstance(spec, dict):
-                raise BridgeError(f"task {name!r} must be an object", "PROJECT_CONFIG_INVALID")
-            bad_keys = set(spec) - allowed_task_keys
-            if bad_keys:
-                raise BridgeError(
-                    f"task {name!r} has unsupported keys: " + ", ".join(sorted(bad_keys)),
-                    "PROJECT_CONFIG_INVALID",
-                )
-            argv = spec.get("argv")
-            if (
-                not isinstance(argv, list)
-                or not argv
-                or not all(isinstance(arg, str) and arg for arg in argv)
-            ):
-                raise BridgeError(
-                    f"task {name!r} needs a non-empty argv list of strings",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            raw_cwd = spec.get("cwd", ".")
-            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
-                raise BridgeError(
-                    f"task {name!r} cwd must be a non-empty string",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            cwd_path = Path(raw_cwd).expanduser()
-            if not cwd_path.is_absolute():
-                cwd_path = project_root / cwd_path
-            cwd = cwd_path.resolve()
-            if not cwd.is_relative_to(project_root):
-                raise BridgeError(
-                    f"task {name!r} cwd escapes project_root", "PROJECT_CONFIG_INVALID"
-                )
-            if not cwd.is_dir():
-                raise BridgeError(
-                    f"task {name!r} cwd is not a directory: {cwd}",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            timeout = spec.get("timeout_seconds", 120)
-            if (
-                isinstance(timeout, bool)
-                or not isinstance(timeout, (int, float))
-                or timeout <= 0
-            ):
-                raise BridgeError(
-                    f"task {name!r} timeout_seconds must be a positive number",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            timeout = max(1, min(int(timeout), MAX_TASK_SECONDS))
-            kind = spec.get("kind", "configured")
-            if not isinstance(kind, str) or not kind.strip():
-                raise BridgeError(
-                    f"task {name!r} kind must be a non-empty string",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            description = spec.get("description", "")
-            if not isinstance(description, str):
-                raise BridgeError(
-                    f"task {name!r} description must be a string",
-                    "PROJECT_CONFIG_INVALID",
-                )
-            configured[name] = {
-                "kind": kind,
-                "argv": list(argv),
-                "cwd": cwd,
-                "timeout_seconds": timeout,
-                "description": description,
-            }
-        self.project_config_workspace = workspace_root
-        self.project_root = project_root
-        self.root = project_root
-        self.config_path = config_path
-        self.configured_tasks = configured
+        loaded = load_project_config(path, self.root)
+        self.project_config_workspace = self.root
+        self.project_root = loaded["project_root"]
+        self.root = self.project_root
+        self.config_path = loaded["config_path"]
+        self.configured_tasks = loaded["tasks"]
 
     def health(self) -> dict[str, Any]:
         """Expose concise degraded health when audit or run-log writes fail."""
@@ -1573,5 +1583,6 @@ __all__ = [
     "VERSION",
     "Workspace",
     "is_protected",
+    "load_project_config",
     "utc_now",
 ]

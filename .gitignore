@@ -1,6 +1,6 @@
-# virtualenvs and caches
-.venv/
-**/.venv/
+# virtualenvs and caches (no trailing slash: also ignore symlinked .venv)
+.venv
+**/.venv
 __pycache__/
 **/__pycache__/
 *.pyc
@@ -13,6 +13,7 @@ data/
 /data/
 
 # secrets and key material
+.secrets/
 .env
 *.env
 !*.env.example

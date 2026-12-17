@@ -16,4 +16,10 @@ if [ ! -x "$PY" ]; then
 fi
 
 cd "$ROOT"
-exec env PYTHONPATH="$ROOT/src" IDE_REPO_ROOT="$ROOT" "$PY" -m ide_server "$@"
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+export IDE_REPO_ROOT="${IDE_REPO_ROOT:-$ROOT}"
+if [ -z "${IDE_BRIDGE_DIR:-}" ]; then
+  IDE_BRIDGE_DIR="$ROOT/tim-mcp-bridge"
+  export IDE_BRIDGE_DIR
+fi
+exec "$PY" -m ide_server "$@"

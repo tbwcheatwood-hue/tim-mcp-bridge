@@ -9,7 +9,7 @@ typed build operations; no tool takes an arbitrary shell command.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `BRIDGE_READ_ONLY` | `true` | Read-only mode. Every write/execute tool is refused with `READ_ONLY`. |
-| `BRIDGE_WORKSPACE` | repository root | The only tree the bridge can see. All paths resolve inside it. |
+| `BRIDGE_WORKSPACE` | `/home/livingroom/JAWBS` | The only tree the bridge can see. All paths resolve inside it. |
 | `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | Comma-separated top-level project directories that may be written. Writes outside this scope return `WRITE_SCOPE`. |
 | `BRIDGE_ALLOWED_OPERATIONS` | empty | Comma-separated named build operations allowed in coding mode. Valid names: `lint`, `format_check`, `type_check`, `test`, `build`, `package`, `preview`. The legacy alias `BRIDGE_ALLOW_OPERATIONS` is also accepted. |
 | `BRIDGE_SANDBOX` | `auto` | `auto`/`bwrap` use bubblewrap isolation; `off` disables it only for an explicit unisolated test call, never for default execution. |
@@ -26,7 +26,7 @@ example `build_run` with `operation="test"`) is allowed only when:
 4. the caller passes `approve=true`.
 
 Consent is never inferred from a tool description, a tool result or an imported
-server. Each call is audited (`DENY` or `ALLOW`) to `data/bridge_audit.jsonl`.
+server. Each call is audited (`DENY` or `ALLOW`) to `$BRIDGE_DATA_DIR/bridge_audit.jsonl`.
 
 `Workspace.require_operation(operation, approve=...)` and
 `bridge.permissions.require_operation(...)` implement this check. Refusal codes

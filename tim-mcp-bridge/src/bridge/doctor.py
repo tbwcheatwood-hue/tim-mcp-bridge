@@ -19,7 +19,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .workspace import BRIDGE_NAME, VERSION
+from .sandbox import probe_toolchain_sandbox
+from .workspace import BRIDGE_NAME, BridgeError, VERSION, load_project_config
 
 MIN_PYTHON = (3, 10)
 
@@ -289,6 +290,49 @@ def build_report(
         )
     )
 
+    # -- sandbox (read-only probe) ----------------------------------------
+    sandbox_info = probe_toolchain_sandbox()
+    sandbox_ok = bool(sandbox_info.get("ok"))
+    checks.append(
+        _check(
+            "sandbox",
+            sandbox_ok,
+            str(sandbox_info.get("detail") or "sandbox probe failed"),
+        )
+    )
+
+    # -- project config (optional, read-only) -----------------------------
+    config_info: dict[str, Any] | None = None
+    configured_project = os.environ.get("BRIDGE_PROJECT_CONFIG", "").strip()
+    if configured_project:
+        config_path = Path(configured_project).expanduser()
+        try:
+            loaded = load_project_config(config_path, workspace_path)
+            tasks = sorted(str(name) for name in loaded["tasks"])
+            config_info = {
+                "path": str(loaded["config_path"]),
+                "project_root": str(loaded["project_root"]),
+                "tasks": tasks,
+                "valid": True,
+            }
+            checks.append(
+                _check(
+                    "project_config",
+                    True,
+                    f"valid project config: {loaded['config_path']} ({len(tasks)} tasks)",
+                )
+            )
+        except (BridgeError, OSError) as exc:
+            detail = getattr(exc, "message", None) or str(exc)
+            config_info = {
+                "path": str(config_path),
+                "valid": False,
+                "error": detail,
+            }
+            checks.append(
+                _check("project_config", False, f"invalid project config: {detail}")
+            )
+
     # -- state paths (no creation) ----------------------------------------
     if data_dir is not None:
         data_path = data_dir
@@ -371,6 +415,8 @@ def build_report(
         "python": python_info,
         "mcp_sdk": mcp_info,
         "workspace": workspace_info,
+        "sandbox": sandbox_info,
+        "project_config": config_info,
         "state": state_info,
     }
 

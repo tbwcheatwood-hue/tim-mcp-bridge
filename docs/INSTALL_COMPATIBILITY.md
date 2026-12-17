@@ -12,6 +12,8 @@ the commands at that directory explicitly.
 | Stable launcher | `~/.local/bin/tim-mcp-bridge` (`--bin-dir` or `BRIDGE_INSTALL_BIN`) |
 | Per-user data dir | `${XDG_DATA_HOME:-~/.local/share}/tim-mcp-bridge` (`--data-dir` or `BRIDGE_DATA_DIR`) |
 | Install metadata | `<data-dir>/.install_state.json` |
+| Desktop shortcut (with `--desktop`) | `~/Desktop/TIM-MCP-Bridge.desktop` (`BRIDGE_DESKTOP_DIR`) |
+| Application entry (with `--desktop`) | `~/.local/share/applications/tim-mcp-bridge.desktop` (`BRIDGE_APPLICATIONS_DIR`) |
 | Migration backups | `<data-dir>/.backups/migrate-*` |
 | Rollback archives | `<data-dir>/.backups/rollback-*` |
 
@@ -29,7 +31,8 @@ cd /path/to/tim-mcp-bridge
 ./scripts/install_bridge.sh install \
   --bin-dir "$HOME/.local/bin" \
   --data-dir "$HOME/.local/share/tim-mcp-bridge" \
-  --workspace /path/to/workspace
+  --workspace /path/to/workspace \
+  --desktop
 ```
 
 Use `--workspace DIR` to embed a default `BRIDGE_WORKSPACE` in the launcher
@@ -60,9 +63,27 @@ legacy state.
 ```
 
 If `--bin-dir` or `--workspace` is omitted, `update` keeps the existing values
-from `.install_state.json`. `update` refuses to run when no install metadata
-exists; run `install` first. The update is atomic for the launcher and metadata
-files.
+from `.install_state.json`. If desktop entries were installed, `update`
+refreshes them too; pass `--desktop` on an existing install to add them, or
+override their paths with `--desktop-dir` and `--applications-dir`. `update`
+refuses to run when no install metadata exists; run `install` first. The update
+is atomic for the launcher, desktop entries and metadata files.
+
+## Desktop shortcut and uninstall
+
+`--desktop` writes a desktop shortcut and an application-menu entry. Both open
+an `xterm` window and run the installed launcher with `--doctor`. The paths are
+recorded in `.install_state.json`, so `status` reports their existence and
+`update` keeps them current.
+
+```bash
+./scripts/install_bridge.sh uninstall
+./scripts/install_bridge.sh uninstall --purge-data
+```
+
+`uninstall` removes the launcher and any recorded desktop entries. It keeps
+state files by default and clears the install metadata. `--purge-data` also
+deletes the per-user data directory.
 
 ## v0.1.0 state compatibility
 
@@ -117,7 +138,8 @@ history without changing anything:
   to a temporary directory first, then migrate the copy.
 - Keep the original archive install intact as a compatibility reference.
 - Do not overwrite the development checkout; this installer writes only the
-  launcher path, the per-user data dir and its own backup directories.
+  launcher path, the per-user data dir, its own backup directories and, with
+  `--desktop`, the desktop and application-menu entries.
 
 ## Verification (no model or agent loop needed)
 
@@ -146,4 +168,5 @@ creates state files.
 The installer tests in `tim-mcp-bridge/tests/test_install_compatibility.py`
 construct representative v0.1.0 databases and audit logs in temp directories and
 verify migration, rollback, source preservation, spaces in paths, launch from
-another working directory, read-only defaults, updates and per-user state routing.
+another working directory, read-only defaults, updates, desktop entries,
+uninstall and per-user state routing.

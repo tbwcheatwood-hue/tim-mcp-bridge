@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Start Antigravity CLI (`agy`) in this workspace with the tim-bridge MCP server
+# available.
+#
+#   scripts/antigravity-bridge               # interactive session
+#   scripts/antigravity-bridge -p "..."      # headless, extra args pass through
+#
+# Why this exists: Google retired the free "Gemini Code Assist for individuals"
+# login that the old `gemini` CLI used — it now fails with
+#   "This client is no longer supported for Gemini Code Assist for individuals.
+#    ... please migrate to the Antigravity suite of products"
+# `agy` is that supported client and it is already signed in on this machine.
+# It reads MCP servers from ~/.gemini/config/mcp_config.json, which already has
+# `tim-bridge` (`agy mcp list` shows it enabled).
+#
+# Why the allow-list: `agy` auto-denies MCP tools in headless (-p) mode because
+# it cannot prompt, so it needs explicit rules. Only the 13 READ-ONLY bridge
+# tools are listed. The four write/run tools (ide_write_file, ide_run_task,
+# ide_start_server, ide_stop_server) are deliberately absent: they still ask
+# interactively and stay denied headless. The bridge's own BRIDGE_READ_ONLY=true
+# gate remains a second, independent barrier.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AGY="${AGY_BIN:-$HOME/.gemini/bin/agy}"
+
+if [ ! -x "$AGY" ]; then
+  echo "antigravity-bridge: Antigravity CLI not found at $AGY" >&2
+  echo "Install it, or point AGY_BIN at the binary." >&2
+  exit 2
+fi
+
+PERMISSIONS='{"permissions":{"allow":[
+  "mcp(tim-bridge/bridge_health)",
+  "mcp(tim-bridge/bridge_capabilities)",
+  "mcp(tim-bridge/system_status)",
+  "mcp(tim-bridge/ide_status)",
+  "mcp(tim-bridge/ide_list_projects)",
+  "mcp(tim-bridge/ide_list_files)",
+  "mcp(tim-bridge/ide_read_file)",
+  "mcp(tim-bridge/ide_list_tasks)",
+  "mcp(tim-bridge/ide_git_status)",
+  "mcp(tim-bridge/ide_git_diff)",
+  "mcp(tim-bridge/ide_read_output)",
+  "mcp(tim-bridge/service_status)",
+  "mcp(tim-bridge/lm_studio_models)"
+]}}'
+
+cd "${BRIDGE_WORKSPACE:-/home/livingroom/JAWBS}"
+exec "$AGY" --settings "$PERMISSIONS" "$@"

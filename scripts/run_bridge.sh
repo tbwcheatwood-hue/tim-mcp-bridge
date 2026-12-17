@@ -36,7 +36,15 @@ if [ ! -x "$PY" ]; then
 fi
 
 export PYTHONPATH="$BRIDGE/src${PYTHONPATH:+:$PYTHONPATH}"
-export BRIDGE_WORKSPACE="${BRIDGE_WORKSPACE:-$ROOT}"
+if [ -z "${BRIDGE_WORKSPACE:-}" ]; then
+  if [ -d /home/livingroom/JAWBS ]; then
+    BRIDGE_WORKSPACE=/home/livingroom/JAWBS
+  else
+    BRIDGE_WORKSPACE="$ROOT"
+  fi
+fi
+export BRIDGE_WORKSPACE
+export BRIDGE_DATA_DIR="${BRIDGE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/tim-mcp-bridge}"
 export BRIDGE_READ_ONLY="${BRIDGE_READ_ONLY:-true}"
 export BRIDGE_KILL_SWITCH="${BRIDGE_KILL_SWITCH:-false}"
 export BRIDGE_WRITE_ALLOW="${BRIDGE_WRITE_ALLOW:-mcp-integration-test}"

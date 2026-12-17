@@ -644,6 +644,31 @@
         </div>
       </div>
 
+      <!-- Protocol Tasks & MCP Apps widgets -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div class="lg:col-span-7 bg-charcoal border border-borderline rounded-md p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2 border-b border-borderline pb-2">
+            <h3 class="text-xs font-mono uppercase tracking-wider text-lavender font-semibold">Protocol Tasks</h3>
+            <button onclick="refreshProtocolTasks()" class="px-2.5 py-1 rounded bg-elevated border border-borderline font-mono text-[11px] text-gray-200 hover:border-lavender">Refresh Tasks</button>
+          </div>
+          <div id="protocolTasksList" class="space-y-2 text-xs text-gray-400">Tasks are loaded in LIVE mode.</div>
+        </div>
+        <div class="lg:col-span-5 bg-charcoal border border-borderline rounded-md p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2 border-b border-borderline pb-2">
+            <h3 class="text-xs font-mono uppercase tracking-wider text-lavender font-semibold">MCP Apps Widget Preview</h3>
+            <button onclick="renderSampleWidget()" class="px-2.5 py-1 rounded bg-elevated border border-borderline font-mono text-[11px] text-gray-200 hover:border-lavender">Render Sample</button>
+          </div>
+          <select id="widgetTypeSelect" class="w-full bg-obsidian border border-borderline rounded px-2 py-1.5 font-mono text-xs text-gray-200">
+            <option value="diff_viewer">diff_viewer</option>
+            <option value="telemetry_grid">telemetry_grid</option>
+            <option value="table">table</option>
+            <option value="chart_series">chart_series</option>
+            <option value="form">form</option>
+          </select>
+          <div id="mcpWidgetPreview" class="space-y-2 text-xs text-gray-400">Select a widget and render its sanitized descriptor.</div>
+        </div>
+      </div>
+
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <!-- Controlled Action Gate -->
         <div class="lg:col-span-6 bg-charcoal border border-borderline rounded-md p-4 space-y-3">
@@ -1056,7 +1081,7 @@ def test_unknown_service_fails_safely():
           }
         ],
         placeholders: {
-          repo: '/home/livingroom/JAWBS/tim-mcp-bridge',
+          repo: '/home/livingroom/tim-mcp-bridge/github-main/tim-mcp-bridge',
           approvedHost: 'tim-sandbox-ubuntu',
           firstService: 'Road Dog',
           serviceId: 'road-dog',
@@ -1893,19 +1918,19 @@ Only emit an mcp-tool block when inspecting live sandbox state or proposing a me
           el.innerHTML = `
             <div class="flex items-center justify-between text-[11px] font-mono mb-1">
               <div class="flex items-center gap-2">
-                <span class="text-lavender font-semibold">${rec.id}</span>
-                <span class="px-1.5 rounded bg-elevated text-gray-300">${rec.namespace}</span>
+                <span class="text-lavender font-semibold">${escapeHtml(rec.id)}</span>
+                <span class="px-1.5 rounded bg-elevated text-gray-300">${escapeHtml(rec.namespace)}</span>
                 <span class="text-olive">${escapeHtml(rec.key || 'fact')}</span>
                 <span class="text-gray-500">v${rec.version}</span>
               </div>
-              <span class="text-gray-500">${rec.source}</span>
+              <span class="text-gray-500">${escapeHtml(rec.source)}</span>
             </div>
             <div class="text-xs text-gray-200">${escapeHtml(rec.content)}</div>`;
           list.appendChild(el);
         });
       }
 
-      document.getElementById('propTargetId').innerHTML = state.memory.map(m => `<option value="${m.id}">${m.id} (${m.namespace})</option>`).join('');
+      document.getElementById('propTargetId').innerHTML = state.memory.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)} (${escapeHtml(m.namespace)})</option>`).join('');
 
       const qList = document.getElementById('approvalQueueList');
       document.getElementById('queueCountLabel').textContent = `${state.queue.length} pending`;
@@ -1918,17 +1943,22 @@ Only emit an mcp-tool block when inspecting live sandbox state or proposing a me
           card.className = 'p-3 rounded bg-obsidian border border-copper/40 space-y-2';
           card.innerHTML = `
             <div class="flex items-center justify-between text-[11px] font-mono">
-              <span class="text-copper font-semibold uppercase">${item.op} ${item.targetId ? '→ ' + item.targetId : ''}</span>
-              <span class="text-lavender">${item.namespace}</span>
+              <span class="text-copper font-semibold uppercase">${escapeHtml(item.op)} ${item.targetId ? '→ ' + escapeHtml(item.targetId) : ''}</span>
+              <span class="text-lavender">${escapeHtml(item.namespace)}</span>
             </div>
             <div class="text-xs text-gray-200">${escapeHtml(item.content || '(Delete target record)')}</div>
             <div class="flex items-center justify-between pt-1">
-              <span class="text-[10px] font-mono text-gray-500">${item.id} • ${item.source}</span>
+              <span class="text-[10px] font-mono text-gray-500">${escapeHtml(item.id)} • ${escapeHtml(item.source)}</span>
               <div class="flex gap-1.5">
-                <button onclick="resolveProposal('${item.id}', true)" class="px-2 py-1 rounded bg-olive/20 border border-olive/50 text-olive font-mono text-[11px]">Approve & Commit</button>
-                <button onclick="resolveProposal('${item.id}', false)" class="px-2 py-1 rounded bg-crimson/15 border border-crimson/40 text-crimson font-mono text-[11px]">Reject</button>
+                <button data-proposal="${escapeHtml(item.id)}" data-approve="1" class="px-2 py-1 rounded bg-olive/20 border border-olive/50 text-olive font-mono text-[11px]">Approve & Commit</button>
+                <button data-proposal="${escapeHtml(item.id)}" data-approve="0" class="px-2 py-1 rounded bg-crimson/15 border border-crimson/40 text-crimson font-mono text-[11px]">Reject</button>
               </div>
             </div>`;
+          card.querySelectorAll('[data-proposal]').forEach(btn =>
+            btn.addEventListener('click', () =>
+              resolveProposal(btn.dataset.proposal, btn.dataset.approve === '1')
+            )
+          );
           qList.appendChild(card);
         });
       }
@@ -3053,6 +3083,297 @@ Verdict         : ${isPass ? 'PASS — Ready for approval' : 'HOLD — Mandatory
   };
 
   /* ------------------------------------------------------------------ */
+  /* Protocol extension panels: tasks + sanitized MCP Apps widgets       */
+  /* ------------------------------------------------------------------ */
+  function safeDomElement(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined && text !== null) element.textContent = String(text);
+    return element;
+  }
+
+  function clearDomElement(container) {
+    while (container && container.firstChild) container.removeChild(container.firstChild);
+  }
+
+  function appendKeyValueRows(parent, entries) {
+    const table = safeDomElement('table', 'w-full text-[11px] font-mono border border-borderline rounded');
+    const tbody = document.createElement('tbody');
+    entries.forEach(function (pair) {
+      const tr = document.createElement('tr');
+      const keyTd = safeDomElement('td', 'px-2 py-1 text-gray-400 border-b border-borderline/60 align-top', pair[0]);
+      const valTd = safeDomElement('td', 'px-2 py-1 text-gray-200 border-b border-borderline/60 break-words', pair[1]);
+      tr.appendChild(keyTd);
+      tr.appendChild(valTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    parent.appendChild(table);
+  }
+
+  function renderTableWidget(parent, payload) {
+    let rows = [];
+    let columns = [];
+    if (Array.isArray(payload)) {
+      rows = payload;
+    } else if (payload && typeof payload === 'object') {
+      if (Array.isArray(payload.rows)) rows = payload.rows;
+      if (Array.isArray(payload.columns)) columns = payload.columns.map(function (c) { return typeof c === 'object' ? (c.label || c.key || c.name) : c; });
+    }
+    if (!rows.length) {
+      parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap', JSON.stringify(payload, null, 2)));
+      return;
+    }
+    if (!columns.length && rows[0] && typeof rows[0] === 'object' && !Array.isArray(rows[0])) {
+      columns = Object.keys(rows[0]);
+    }
+    const table = safeDomElement('table', 'w-full text-[11px] font-mono border border-borderline rounded');
+    if (columns.length) {
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      columns.forEach(function (col) {
+        headRow.appendChild(safeDomElement('th', 'px-2 py-1 text-left text-gray-300 border-b border-borderline', col));
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+    }
+    const tbody = document.createElement('tbody');
+    rows.forEach(function (row) {
+      const tr = document.createElement('tr');
+      if (Array.isArray(row)) {
+        row.forEach(function (cell) { tr.appendChild(safeDomElement('td', 'px-2 py-1 text-gray-200 border-b border-borderline/60', typeof cell === 'object' ? JSON.stringify(cell) : cell)); });
+      } else if (row && typeof row === 'object') {
+        columns.forEach(function (col) { tr.appendChild(safeDomElement('td', 'px-2 py-1 text-gray-200 border-b border-borderline/60', typeof row[col] === 'object' ? JSON.stringify(row[col]) : row[col])); });
+      } else {
+        tr.appendChild(safeDomElement('td', 'px-2 py-1 text-gray-200 border-b border-borderline/60', row));
+      }
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    parent.appendChild(table);
+  }
+
+  function renderDiffWidget(parent, payload) {
+    if (typeof payload === 'string') {
+      parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap overflow-x-auto', payload));
+      return;
+    }
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const fileLabel = data.file || data.path || data.filename;
+    if (fileLabel) parent.appendChild(safeDomElement('div', 'font-mono text-[11px] text-lavender', fileLabel));
+    const diff = data.diff || data.patch || data.text;
+    if (typeof diff === 'string') {
+      parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap overflow-x-auto max-h-60', diff));
+      return;
+    }
+    const before = data.before !== undefined ? data.before : data.old;
+    const after = data.after !== undefined ? data.after : data.new;
+    if (before !== undefined || after !== undefined) {
+      const grid = safeDomElement('div', 'grid grid-cols-1 sm:grid-cols-2 gap-2');
+      [['Before', before], ['After', after]].forEach(function (pair) {
+        const col = safeDomElement('div', 'space-y-1');
+        col.appendChild(safeDomElement('div', 'font-mono text-[10px] uppercase text-gray-400', pair[0]));
+        col.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap overflow-x-auto max-h-48', pair[1] === undefined || pair[1] === null ? '' : (typeof pair[1] === 'string' ? pair[1] : JSON.stringify(pair[1], null, 2))));
+        grid.appendChild(col);
+      });
+      parent.appendChild(grid);
+      return;
+    }
+    parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap', JSON.stringify(data, null, 2)));
+  }
+
+  function renderTelemetryWidget(parent, payload) {
+    let metrics = payload;
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      metrics = payload.metrics || payload.items || payload;
+    }
+    const entries = [];
+    if (Array.isArray(metrics)) {
+      metrics.forEach(function (item) {
+        if (item && typeof item === 'object') {
+          const label = item.label || item.name || item.key || '';
+          const value = item.value !== undefined ? item.value : '';
+          const unit = item.unit ? ' ' + item.unit : '';
+          entries.push([label, String(value) + unit]);
+        } else {
+          entries.push(['', item]);
+        }
+      });
+    } else if (metrics && typeof metrics === 'object') {
+      Object.keys(metrics).forEach(function (key) { entries.push([key, metrics[key]]); });
+    }
+    if (!entries.length) {
+      parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap', JSON.stringify(payload, null, 2)));
+      return;
+    }
+    const grid = safeDomElement('div', 'grid grid-cols-2 gap-2');
+    entries.forEach(function (pair) {
+      const card = safeDomElement('div', 'bg-obsidian border border-borderline rounded p-2');
+      card.appendChild(safeDomElement('div', 'font-mono text-[10px] text-gray-400', pair[0]));
+      card.appendChild(safeDomElement('div', 'font-mono text-sm text-gray-100', pair[1]));
+      grid.appendChild(card);
+    });
+    parent.appendChild(grid);
+  }
+
+  function renderChartWidget(parent, payload) {
+    const data = payload && typeof payload === 'object' ? payload : {};
+    const series = Array.isArray(data.series) ? data.series : [];
+    if (!series.length) {
+      parent.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap', JSON.stringify(payload, null, 2)));
+      return;
+    }
+    series.forEach(function (entry) {
+      const item = entry && typeof entry === 'object' ? entry : { label: 'series', values: Array.isArray(entry) ? entry : [entry] };
+      const values = Array.isArray(item.values) ? item.values : (Array.isArray(item.data) ? item.data : []);
+      const label = item.label || item.name || 'series';
+      parent.appendChild(safeDomElement('div', 'font-mono text-[11px] text-lavender', label));
+      const numeric = values.map(function (v) { const n = Number(v); return Number.isFinite(n) ? n : 0; });
+      const max = Math.max.apply(null, numeric.map(function (v) { return Math.abs(v); }).concat([1]));
+      numeric.forEach(function (value, index) {
+        const row = safeDomElement('div', 'flex items-center gap-2 font-mono text-[10px]');
+        row.appendChild(safeDomElement('span', 'w-14 truncate text-gray-400', (Array.isArray(data.labels) && data.labels[index] !== undefined) ? data.labels[index] : String(index)));
+        const track = safeDomElement('div', 'flex-1 h-2 bg-obsidian border border-borderline rounded overflow-hidden');
+        const bar = safeDomElement('div', 'h-full bg-lavender');
+        bar.style.width = Math.max(1, Math.round(Math.abs(value) / max * 100)) + '%';
+        track.appendChild(bar);
+        row.appendChild(track);
+        row.appendChild(safeDomElement('span', 'w-16 text-right text-gray-200', String(value)));
+        parent.appendChild(row);
+      });
+    });
+  }
+
+  function renderFormWidget(parent, payload) {
+    const fields = payload && Array.isArray(payload.fields) ? payload.fields : [];
+    if (!fields.length) {
+      renderTelemetryWidget(parent, payload);
+      return;
+    }
+    const form = safeDomElement('div', 'space-y-2');
+    fields.forEach(function (field, index) {
+      const info = field && typeof field === 'object' ? field : { label: String(field) };
+      const label = safeDomElement('label', 'block font-mono text-[11px] text-gray-400', info.label || info.name || ('field ' + index));
+      const input = document.createElement('input');
+      input.type = info.type === 'password' ? 'text' : (info.type || 'text');
+      input.value = info.value !== undefined && info.value !== null ? String(info.value) : '';
+      input.readOnly = true;
+      input.className = 'w-full mt-1 bg-obsidian border border-borderline rounded px-2 py-1 font-mono text-xs text-gray-200';
+      form.appendChild(label);
+      form.appendChild(input);
+    });
+    parent.appendChild(form);
+  }
+
+  window.renderMCPWidget = function (descriptor, container) {
+    const target = container || document.getElementById('mcpWidgetPreview');
+    if (!target) return;
+    clearDomElement(target);
+    if (!descriptor || typeof descriptor !== 'object') {
+      target.appendChild(safeDomElement('div', 'text-crimson font-mono text-xs', 'Invalid widget descriptor'));
+      return;
+    }
+    const widgetType = String(descriptor.widget_type || '').toLowerCase();
+    target.appendChild(safeDomElement('div', 'font-mono text-xs text-lavender', descriptor.title || widgetType || 'widget'));
+    const body = safeDomElement('div', 'space-y-2');
+    const payload = descriptor.payload;
+    if (widgetType === 'table') renderTableWidget(body, payload);
+    else if (widgetType === 'diff_viewer') renderDiffWidget(body, payload);
+    else if (widgetType === 'telemetry_grid') renderTelemetryWidget(body, payload);
+    else if (widgetType === 'chart_series') renderChartWidget(body, payload);
+    else if (widgetType === 'form') renderFormWidget(body, payload);
+    else body.appendChild(safeDomElement('pre', 'bg-obsidian border border-borderline rounded p-2 font-mono text-[11px] text-gray-300 whitespace-pre-wrap', JSON.stringify(descriptor, null, 2)));
+    target.appendChild(body);
+  };
+  window.renderUiWidget = window.renderMCPWidget;
+
+  window.refreshProtocolTasks = async function () {
+    const list = document.getElementById('protocolTasksList');
+    if (!list) return;
+    clearDomElement(list);
+    if (!LIVE.enabled) {
+      list.appendChild(safeDomElement('div', 'font-mono text-xs text-gray-500', 'Tasks are available in LIVE mode.'));
+      return;
+    }
+    const result = await api('POST', '/api/mcp/call', { tool: 'task_status', arguments: { include_completed: true } });
+    const envelope = result.ok && result.data ? result.data.result : null;
+    if (!result.ok || !envelope || envelope.ok === false) {
+      const message = envelope && envelope.error ? envelope.error : errMsg(result);
+      list.appendChild(safeDomElement('div', 'font-mono text-xs text-crimson', message));
+      return;
+    }
+    const tasks = (envelope.data && Array.isArray(envelope.data.tasks)) ? envelope.data.tasks : [];
+    if (!tasks.length) {
+      list.appendChild(safeDomElement('div', 'font-mono text-xs text-gray-500', 'No tasks recorded.'));
+      return;
+    }
+    tasks.slice(0, 12).forEach(function (task) {
+      const row = safeDomElement('div', 'p-2 rounded bg-obsidian border border-borderline/80 flex flex-wrap items-center justify-between gap-2');
+      const info = safeDomElement('div', 'min-w-0 space-y-0.5');
+      info.appendChild(safeDomElement('div', 'font-mono text-[11px] text-gray-200 break-all', task.tool_name || 'task'));
+      info.appendChild(safeDomElement('div', 'font-mono text-[10px] text-gray-500', (task.task_id || '') + ' · ' + (task.status || 'unknown') + ' · ' + Math.round(Number(task.progress || 0) * 100) + '%'));
+      row.appendChild(info);
+      const terminal = ['completed', 'failed', 'cancelled'].indexOf(String(task.status || '')) !== -1;
+      if (!terminal) {
+        const cancelBtn = safeDomElement('button', 'px-2 py-1 rounded bg-crimson/15 border border-crimson/50 font-mono text-[10px] text-crimson hover:bg-crimson/25', 'Cancel');
+        cancelBtn.type = 'button';
+        cancelBtn.onclick = function () { window.cancelProtocolTask(task.task_id); };
+        row.appendChild(cancelBtn);
+      }
+      list.appendChild(row);
+    });
+  };
+
+  window.cancelProtocolTask = async function (taskId) {
+    if (!LIVE.enabled) return;
+    const result = await api('POST', '/api/mcp/call', {
+      tool: 'call_discovered_tool',
+      arguments: { tool_name: 'task_cancel', arguments: { task_id: taskId, approve: true } }
+    });
+    const envelope = result.ok && result.data ? result.data.result : null;
+    if (!result.ok || !envelope || envelope.ok === false) {
+      showToast((envelope && envelope.error) ? envelope.error : errMsg(result), 'crimson');
+    } else {
+      showToast('Task cancel requested', 'copper');
+    }
+    await window.refreshProtocolTasks();
+    await refreshAudit();
+  };
+
+  window.renderSampleWidget = async function () {
+    const select = document.getElementById('widgetTypeSelect');
+    const container = document.getElementById('mcpWidgetPreview');
+    if (!select || !container) return;
+    if (!LIVE.enabled) {
+      clearDomElement(container);
+      container.appendChild(safeDomElement('div', 'font-mono text-xs text-gray-500', 'Widgets are available in LIVE mode.'));
+      return;
+    }
+    const widgetType = select.value;
+    const samples = {
+      diff_viewer: { file: 'tim-mcp-bridge/src/bridge/server.py', diff: '- old line\n+ new line' },
+      telemetry_grid: { metrics: [{ label: 'GPU', value: 42, unit: '%' }, { label: 'VRAM', value: '3.2', unit: 'GB' }] },
+      table: { columns: ['Name', 'Tier'], rows: [{ Name: 'tool_search', Tier: 'read' }, { Name: 'run_code_mode', Tier: 'exec' }] },
+      chart_series: { labels: ['t1', 't2', 't3'], series: [{ label: 'latency', values: [12, 8, 15] }] },
+      form: { fields: [{ label: 'Target', value: 'local' }, { label: 'Mode', value: 'read' }] }
+    };
+    const result = await api('POST', '/api/mcp/call', {
+      tool: 'call_discovered_tool',
+      arguments: {
+        tool_name: 'ui_emit_widget',
+        arguments: { widget_type: widgetType, title: 'Sample ' + widgetType, payload: samples[widgetType] || {} }
+      }
+    });
+    const envelope = result.ok && result.data ? result.data.result : null;
+    if (!result.ok || !envelope || envelope.ok === false) {
+      clearDomElement(container);
+      container.appendChild(safeDomElement('div', 'font-mono text-xs text-crimson', (envelope && envelope.error) ? envelope.error : errMsg(result)));
+      return;
+    }
+    window.renderMCPWidget(envelope.data, container);
+  };
+
+  /* ------------------------------------------------------------------ */
   /* Dashboard + action gate                                             */
   /* ------------------------------------------------------------------ */
   window.renderDashboard = function () {
@@ -3085,6 +3406,7 @@ Verdict         : ${isPass ? 'PASS — Ready for approval' : 'HOLD — Mandatory
         kill.className = 'text-sm font-mono font-semibold mt-1 ' + (data.kill_switch ? 'text-crimson' : 'text-olive');
       }
     });
+    window.refreshProtocolTasks();
     return refreshAudit();
   };
 

@@ -31,7 +31,7 @@ This project is a small, dependency-light answer to both: one stdio server that 
 - **33 native tools** over the workspace: project discovery, bounded navigation/diagnostics, atomic multi-file patch preview/apply/undo, Git review, typed language adapters, plan/run/cancel/verify build workflow, loopback previews, operator-approved MCP imports, task discovery and execution, dev-server control, and loopback service probes.
 - **Read-only by default.** 23 tools are always available; 10 require both `approve=true` *and* a bridge started with coding mode enabled, further limited to an explicit write allowlist and named build operations.
 - **Structured refusals.** A denied call returns `{"ok": false, "error": {"code": "READ_ONLY", ...}}` — the model reads a reason instead of guessing at an exception.
-- **An audit trail.** Every allow and deny is appended to `data/bridge_audit.jsonl`; every task run to `data/bridge_runs.jsonl`.
+- **An audit trail.** Every allow and deny is appended to `$BRIDGE_DATA_DIR/bridge_audit.jsonl`; every task run to `$BRIDGE_DATA_DIR/bridge_runs.jsonl`.
 - A **bundled read-only IDE** (FastAPI + a single HTML page) so you can watch the same tools being called from a UI, and a set of scripts that verify and operate the whole thing.
 
 It is deliberately not a chat app, not a replacement IDE, and not a second assistant. It is the shared access layer between the assistants you already use.
@@ -88,12 +88,16 @@ tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.tx
 
 # optional: stable per-user launcher for MCP clients
 ./scripts/install_bridge.sh install --workspace /path/to/workspace
-./scripts/install_bridge.sh update
+./scripts/install_bridge.sh update --desktop
 ```
 
 The per-user installer writes `~/.local/bin/tim-mcp-bridge` and keeps state in
 `~/.local/share/tim-mcp-bridge`. Use the installed launcher in client configs;
-the repo launcher remains available for development and probes.
+the repo launcher remains available for development and probes. With
+`--desktop` or `--desktop-dir`, the installer also writes a desktop shortcut
+and an application-menu entry that open a terminal and run the launcher with
+`--doctor`. `./scripts/install_bridge.sh uninstall` removes the launcher and
+shortcuts; add `--purge-data` to remove per-user state too.
 
 `mcp_probe.py` is the point of the whole exercise: it spawns the bridge exactly as a client does, runs the JSON-RPC handshake, lists the tools and calls the read-only ones. Expected tail:
 
@@ -163,7 +167,7 @@ inspect → search → plan → edit → run → verify workflow.
 | --- | --- | --- |
 | `ide_write_file` | `path`, `content`, `approve` | create/overwrite, allowlisted projects only |
 | `ide_run_task` | `project?`, `task`, `approve`, `timeout_seconds?` | run a *discovered* task in a sandbox, capture exit code |
-| `ide_start_server` | `project?`, `task`, `approve`, `port?` | start a sandboxed task detached, log to `data/servers/` |
+| `ide_start_server` | `project?`, `task`, `approve`, `port?` | start a sandboxed task detached, log under `$BRIDGE_DATA_DIR/servers/` |
 | `ide_stop_server` | `pid`, `approve` | stop a server this bridge started |
 | `ide_patch_apply` | `patch_id`, `approve` | apply a previewed patch atomically after stale checks |
 | `ide_patch_undo` | `patch_id`, `approve` | undo a bridge-owned patch if files are unchanged |
@@ -184,9 +188,9 @@ Policy is environment, not a config file the model can edit.
 | `BRIDGE_KILL_SWITCH` | `false` | refuses every tool except `bridge_health` |
 | `BRIDGE_WRITE_ALLOW` | `mcp-integration-test` | comma-separated top-level projects writes may touch |
 | `BRIDGE_ALLOWED_OPERATIONS` | empty | named build operations allowed in coding mode |
-| `BRIDGE_WORKSPACE` | repo root | the only tree the bridge can see |
+| `BRIDGE_WORKSPACE` | `/home/livingroom/JAWBS` (checkout root if absent) | the only tree the bridge can see |
 | `BRIDGE_IDE_URL` | `http://127.0.0.1:8787` | IDE backend probed by `ide_status` |
-| `BRIDGE_DATA_DIR` | `<workspace>/data` | where the audit and run ledgers are written |
+| `BRIDGE_DATA_DIR` | `~/.local/share/tim-mcp-bridge` | where the audit and run ledgers are written |
 | `BRIDGE_MCP_IMPORTS_CONFIG` | unset | operator-approved imported MCP server config |
 | `BRIDGE_ADAPTERS_FILE` | unset | optional declarative adapter recipes |
 | `BRIDGE_LSP_SERVERS` | unset | optional language-server command map |
@@ -240,7 +244,7 @@ Three independent gates then apply: write mode enabled, the project in `BRIDGE_W
 
 ## Security model
 
-There is no listening socket. The bridge reads stdin and writes stdout; the only network calls it makes are loopback probes it is explicitly asked for. These refusals were taken from live MCP calls (see `data/bridge_audit.jsonl`):
+There is no listening socket. The bridge reads stdin and writes stdout; the only network calls it makes are loopback probes it is explicitly asked for. These refusals were taken from live MCP calls (see `bridge_audit.jsonl` in `BRIDGE_DATA_DIR`):
 
 | Attempt | Result |
 | --- | --- |
@@ -267,8 +271,8 @@ tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # bridge
 .venv/bin/python -m pytest tests/ide_server -q                       # IDE backend
 ```
 
-- **150 bridge tests** (3 conditional skips when Go/JVM/.NET toolchains are absent) — real files, real subprocesses, real MCP stdio, sandbox checks, imported-tool policy, warm LSP pooling, adapter fixtures, security and concurrency tests.
-- **69 IDE backend tests** — path scoping, the action gate, API integration, memory, and a live MCP call test.
+- **158 bridge tests** (3 conditional skips when Go/JVM/.NET toolchains are absent) — real files, real subprocesses, real MCP stdio, sandbox checks, imported-tool policy, warm LSP pooling, adapter fixtures, security and concurrency tests.
+- **88 IDE backend tests** — path scoping, the action gate, API integration, memory, tool-tier gates, and a live MCP call test.
 
 Both suites run on the standard library plus what the two requirement files declare. No mocks stand in for hardware or for the MCP transport.
 
@@ -287,8 +291,10 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 ├── tim_lab_mcp_ide.html       # the single-page IDE UI
 ├── scripts/
 │   ├── run_bridge.sh          # repo launcher used by probes and the installer
-│   ├── install_bridge.sh      # per-user install/update/status/rollback
+│   ├── install_bridge.sh      # per-user install/update/uninstall/status/rollback
 │   ├── run_ide.sh             # IDE backend launcher
+│   ├── start_stack.sh         # start/status/stop helper
+│   ├── antigravity-bridge     # Antigravity CLI wrapper with read-only allow-list
 │   ├── mcp_probe.py           # real MCP handshake + real tool calls
 │   ├── mcp_doctor.sh          # one-command health check
 │   └── mcp_write_toggle.sh    # controlled write access (off by default)
