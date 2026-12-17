@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -144,6 +145,46 @@ def test_prepare_command_disables_network_and_limits_filesystem(root: Path, tmp_
     assert (root / "app" / "written.txt").read_text(encoding="utf-8") == "ok\n"
     assert (root / "readme.md").read_text(encoding="utf-8") == "# ws\n"
     assert scratch is not None and not scratch.exists()
+
+
+def test_prepare_command_mounts_symlinked_interpreter_prefix(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bridge import sandbox
+
+    real_prefix = Path(sys.prefix).resolve()
+    alias = tmp_path / "venv-alias"
+    alias.symlink_to(real_prefix, target_is_directory=True)
+    interpreter = alias / Path(sys.executable).relative_to(sys.prefix)
+    script_dir = tmp_path / "srv"
+    script_dir.mkdir()
+    script = script_dir / "script.py"
+    script.write_text(
+        f"#!{interpreter}\nprint('alias-interpreter-ok')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setattr(sandbox, "sys_prefix", lambda: str(alias))
+
+    prepared = prepare_command(
+        [str(script)],
+        workspace_root=root,
+        cwd=root / "app",
+        extra_ro_paths=[script_dir],
+    )
+    try:
+        completed = subprocess.run(
+            prepared.argv,
+            env=prepared.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    finally:
+        prepared.cleanup()
+    assert completed.returncode == 0, completed.stderr
+    assert "alias-interpreter-ok" in completed.stdout
 
 
 def test_prepare_command_network_opt_in(root: Path) -> None:

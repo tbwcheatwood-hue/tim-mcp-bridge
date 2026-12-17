@@ -163,13 +163,26 @@ def _toolchain_ro_paths() -> list[Path]:
         if path.exists():
             candidates.append(path)
     # Bind the venv prefix used by the running bridge interpreter so project
-    # commands that invoke sys.executable keep their installed packages.
+    # commands that invoke sys.executable keep their installed packages. Keep
+    # both the literal prefix and its resolved target: a venv can be reached
+    # through a symlink, and shebangs or Makefiles may use either path.
+    raw_prefix = Path(sys_prefix())
+    prefix_candidates: list[Path] = [raw_prefix]
     try:
-        prefix = Path(sys_prefix()).resolve()
+        resolved_prefix = raw_prefix.resolve()
     except OSError:
-        prefix = None
-    if prefix is not None and prefix.exists():
-        if not any(prefix == p or prefix.is_relative_to(p.resolve()) for p in [Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"), Path("/opt")]):
+        resolved_prefix = None
+    if resolved_prefix is not None and resolved_prefix != raw_prefix:
+        prefix_candidates.append(resolved_prefix)
+    for prefix in prefix_candidates:
+        try:
+            resolved = prefix.resolve()
+        except OSError:
+            continue
+        if prefix.exists() and not any(
+            resolved == p or resolved.is_relative_to(p.resolve())
+            for p in [Path("/usr"), Path("/bin"), Path("/lib"), Path("/lib64"), Path("/opt")]
+        ):
             candidates.append(prefix)
     # Also expose real toolchain locations resolved through symlinks in
     # ~/.local/bin (node, flutter, dart) without exposing sibling home data.
@@ -198,11 +211,12 @@ def _toolchain_ro_paths() -> list[Path]:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved in seen:
-            continue
         if _is_sensitive_home_path(resolved):
             continue
-        seen.add(resolved)
+        key = Path(os.path.abspath(candidate))
+        if key in seen:
+            continue
+        seen.add(key)
         unique.append(candidate)
     return unique
 
