@@ -1,4 +1,4 @@
-# tim-mcp-bridge
+# tim-mcp-bridge — local install
 
 **A local [MCP](https://modelcontextprotocol.io) server that gives AI assistants the real contents of your workspace — not their memory of it.**
 
@@ -16,16 +16,27 @@
 
 ---
 
-## Why this exists
+## Table of contents
 
-An assistant that cannot read your repository will still answer confidently about it. The usual fix is to paste files into a chat, which is slow, lossy and stale. MCP solves the shape of the problem: a server exposes tools, the client's model calls them. But two things usually go wrong in practice:
+- [What this is](#what-this-is)
+- [Pictures](#pictures)
+- [Installed on this computer](#installed-on-this-computer)
+- [Architecture](#architecture)
+- [See it running](#see-it-running)
+- [Quick start on another machine](#quick-start-on-another-machine)
+- [Tools](#tools)
+- [Configuration](#configuration)
+- [Client setup](#client-setup)
+- [Write access is off by default](#write-access-is-off-by-default)
+- [Security model](#security-model)
+- [Testing](#testing)
+- [Layout](#layout)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
 
-1. **The tools are unverified.** A config file and a green "Connected" badge prove a process started — not that a tool returned anything real.
-2. **The permissions live in the wrong place.** If the client is the only thing enforcing read-only, any second client bypasses it.
+---
 
-This project is a small, dependency-light answer to both: one stdio server that every assistant can attach to, with **policy enforced inside the server**, and a probe that performs a genuine MCP handshake and real tool calls so "it works" is a measurement rather than a hope.
-
-## What it is
+## What this is
 
 - A **stdio MCP server** (`mcp` Python SDK). No HTTP listener, no database, no daemon — clients spawn it, speak JSON-RPC over stdin/stdout, and it exits.
 - **33 native tools** over the workspace: project discovery, bounded navigation/diagnostics, atomic multi-file patch preview/apply/undo, Git review, typed language adapters, plan/run/cancel/verify build workflow, loopback previews, operator-approved MCP imports, task discovery and execution, dev-server control, and loopback service probes.
@@ -35,6 +46,102 @@ This project is a small, dependency-light answer to both: one stdio server that 
 - A **bundled read-only IDE** (FastAPI + a single HTML page) so you can watch the same tools being called from a UI, and a set of scripts that verify and operate the whole thing.
 
 It is deliberately not a chat app, not a replacement IDE, and not a second assistant. It is the shared access layer between the assistants you already use.
+
+---
+
+## Pictures
+
+**1. The IDE workbench** — the bridge reports `LIVE`, read-only is ON, and the source tree is browsable. Files open locked until writes are enabled.
+
+<p align="center">
+  <img src="docs/images/ide-workbench.png" alt="MCP IDE workbench showing LIVE bridge status, READ-ONLY ON, project file tree, and a locked README.md." width="900">
+</p>
+
+**2. Architecture** — independent clients each spawn the same stdio server, and every tool call goes through the policy layer and the audit ledger.
+
+<p align="center">
+  <img src="docs/images/architecture.svg" alt="Architecture diagram: Freebuff, other stdio MCP clients, and the IDE backend spawn the same stdio MCP server, which routes every tool through a policy layer and writes an append-only audit ledger." width="1000">
+</p>
+
+**3. A real tool call** — `bridge_capabilities()` ran through the IDE's own MCP client: verdict `ALLOW`, real latency, and the live response body.
+
+<p align="center">
+  <img src="docs/images/mcp-tool-run.png" alt="IDE MCP sandbox: verdict ALLOW, latency 312.8 ms, and JSON response showing mode LIVE, simulated false, transport stdio, read_only_mode true." width="1000">
+</p>
+
+**4. The MCP sandbox** — the interactive tool runner with its enforced allowlist, fault injection modes, and staged read-only adapters.
+
+<p align="center">
+  <img src="docs/images/mcp-sandbox.png" alt="IDE MCP sandbox panel: interactive tool runner restricted to an allowlist, mechanical fault injection modes, and staged read-only adapters." width="1000">
+</p>
+
+Note the `simulated: false` and `mode: LIVE` fields in every response. The bridge never fabricates a result: a tool either observed the real thing or reported why it could not.
+
+---
+
+## Installed on this computer
+
+This copy is installed and running on this machine:
+
+| Item | Path / value |
+| --- | --- |
+| Checkout | `/home/monolith/tim-mcp-bridge` |
+| Workspace root | `/home/monolith/tim-mcp-bridge` (`BRIDGE_WORKSPACE`) |
+| Bridge virtualenv | `/home/monolith/tim-mcp-bridge/tim-mcp-bridge/.venv` |
+| IDE backend virtualenv | `/home/monolith/tim-mcp-bridge/.venv` |
+| Per-user launcher | `/home/monolith/.local/bin/tim-mcp-bridge` |
+| Per-user data dir | `/home/monolith/.local/share/tim-mcp-bridge` |
+| IDE backend | `http://127.0.0.1:8787` (loopback only) |
+| IDE user service | `tim-mcp-ide.service` (enabled, starts at login) |
+| Desktop shortcut — health check | `~/Desktop/TIM-MCP-Bridge.desktop` |
+| Desktop shortcut — IDE page | `~/Desktop/TIM-MCP-IDE.desktop` |
+| Application menu entries | `tim-mcp-bridge.desktop`, `tim-mcp-ide.desktop` in `~/.local/share/applications` |
+| Environment tool | `uv` at `/home/monolith/.local/bin/uv` (used because `python3 -m venv` had no `ensurepip`) |
+
+### Desktop launchers
+
+- **TIM MCP Bridge** opens a terminal and runs `tim-mcp-bridge --doctor`. It prints the JSON health report and ends with `RESULT: healthy` or the failing check. The window stays open until you press Enter.
+- **TIM MCP IDE** starts `tim-mcp-ide.service` if needed and opens `http://127.0.0.1:8787` in the default browser.
+
+### Check it
+
+```bash
+~/.local/bin/tim-mcp-bridge --doctor                      # ok=true, 7 checks
+cd ~/tim-mcp-bridge && ./scripts/mcp_probe.py             # real handshake + tool calls
+systemctl --user status tim-mcp-ide                       # IDE backend
+curl -s http://127.0.0.1:8787/api/health                  # {"status":"ok","mode":"LIVE",...}
+```
+
+The probe on this machine reports `ide_reachable=True`, 33 tools, and `RESULT: handshake, discovery and every call succeeded`.
+
+### Start, stop, and logs
+
+```bash
+systemctl --user restart tim-mcp-ide      # restart the IDE backend
+systemctl --user stop tim-mcp-ide         # stop it
+journalctl --user -u tim-mcp-ide -n 30    # recent log lines
+```
+
+The bridge itself has no daemon. MCP clients spawn `~/.local/bin/tim-mcp-bridge` on demand and it exits with the client.
+
+### Connect an MCP client
+
+Point the client at the installed launcher, not at the repository script, and keep policy in the launcher:
+
+```json
+{
+  "mcpServers": {
+    "tim-bridge": {
+      "type": "stdio",
+      "command": "/home/monolith/.local/bin/tim-mcp-bridge",
+      "args": [],
+      "env": { "BRIDGE_READ_ONLY": "true", "BRIDGE_WRITE_ALLOW": "mcp-integration-test" }
+    }
+  }
+}
+```
+
+---
 
 ## Architecture
 
@@ -52,23 +159,32 @@ Independent clients, one server, and the policy sits in the middle:
 
 Because each client spawns its own short-lived child process, they never contend for a port, a lock or a socket. They share the *machine*, not a server instance. Every client sees the same files and the same Git state, and all of them get the same answer from the policy layer.
 
+---
+
 ## See it running
 
-The tool runner below executed `bridge_capabilities()` against the live bridge through the IDE's own MCP client — a real verdict of `ALLOW`, a real latency, and the response body straight off the wire:
+The tool runner executed `bridge_capabilities()` against the live bridge through the IDE's own MCP client — a real verdict of `ALLOW`, a real latency, and the response body straight off the wire. See picture 3 above.
 
-<p align="center">
-  <img src="docs/images/mcp-tool-run.png" alt="IDE MCP sandbox: verdict ALLOW, latency 312.8 ms, and the JSON response showing mode LIVE, simulated false, transport stdio, read_only_mode true." width="1000">
-</p>
+`mcp_probe.py` is the proof: it spawns the bridge exactly as a client does, runs the JSON-RPC handshake, lists all 33 tools and calls the read-only ones. Expected tail:
 
-The sandbox on its own, with the enforced allowlist and the staged read-only adapters:
+```
+[ OK ] initialize: tim-mcp-bridge 1.0.0, protocol 2025-11-25
+[ OK ] capabilities: tools, resources, prompts
+[ OK ] tools/list: 33 tools
+[ OK ] bridge_health: live=LIVE simulated=False
+         ide_reachable=True read_only=True workspace=/home/monolith/tim-mcp-bridge
+[ OK ] bridge_capabilities: live=LIVE simulated=False
+         tools=33 read_only=True kill_switch=False
+[ OK ] ide_status: live=LIVE simulated=False
+         url=http://127.0.0.1:8787 reachable=True version=0.1.0 mode=LIVE
+RESULT: handshake, discovery and every call succeeded
+```
 
-<p align="center">
-  <img src="docs/images/mcp-sandbox.png" alt="IDE MCP sandbox panel: interactive tool runner restricted to an allowlist, mechanical fault injection modes, and staged read-only adapters." width="1000">
-</p>
+`ide_reachable` is `false` until the IDE backend is running — that is a real observation, not a failure of the bridge.
 
-Note the `simulated: false` and `mode: LIVE` fields in every response. The bridge never fabricates a result: a tool either observed the real thing or reported why it could not.
+---
 
-## Quick start
+## Quick start on another machine
 
 Requires Python 3.10+ and `git`. No Node, no build step.
 
@@ -91,28 +207,9 @@ tim-mcp-bridge/.venv/bin/python -m pip install -r tim-mcp-bridge/requirements.tx
 ./scripts/install_bridge.sh update --desktop
 ```
 
-The per-user installer writes `~/.local/bin/tim-mcp-bridge` and keeps state in
-`~/.local/share/tim-mcp-bridge`. Use the installed launcher in client configs;
-the repo launcher remains available for development and probes. With
-`--desktop` or `--desktop-dir`, the installer also writes a desktop shortcut
-and an application-menu entry that open a terminal and run the launcher with
-`--doctor`. `./scripts/install_bridge.sh uninstall` removes the launcher and
-shortcuts; add `--purge-data` to remove per-user state too.
+The per-user installer writes `~/.local/bin/tim-mcp-bridge` and keeps state in `~/.local/share/tim-mcp-bridge`. Use the installed launcher in client configs; the repo launcher remains available for development and probes. With `--desktop` or `--desktop-dir`, the installer also writes a desktop shortcut and an application-menu entry that open a terminal and run the launcher with `--doctor`. `./scripts/install_bridge.sh uninstall` removes the launcher and shortcuts; add `--purge-data` to remove per-user state too.
 
-`mcp_probe.py` is the point of the whole exercise: it spawns the bridge exactly as a client does, runs the JSON-RPC handshake, lists the tools and calls the read-only ones. Expected tail:
-
-```
-[ OK ] initialize: tim-mcp-bridge 1.0.0, protocol 2025-11-25
-[ OK ] capabilities: tools, resources, prompts
-[ OK ] tools/list: 33 tools
-[ OK ] bridge_health: live=LIVE simulated=False
-         ide_reachable=False read_only=True workspace=/path/to/workspace
-[ OK ] bridge_capabilities: live=LIVE simulated=False
-         tools=33 read_only=True kill_switch=False
-RESULT: handshake, discovery and every call succeeded
-```
-
-`ide_reachable` is `false` until you start the IDE backend (next section) — that is a real observation, not a failure of the bridge.
+> If your desktop has no `xterm`, edit the generated `.desktop` files to use your terminal instead. On this machine they use `ptyxis` and a small helper at `~/.local/bin/tim-mcp-bridge-doctor` that keeps the window open.
 
 ### Optional: the IDE backend
 
@@ -123,6 +220,8 @@ python3 -m venv .venv
 ```
 
 It binds to loopback only and refuses to start on any other host. With it running, `ide_status` reports reachable and the screenshots above are what you see.
+
+---
 
 ## Tools
 
@@ -178,6 +277,8 @@ inspect → search → plan → edit → run → verify workflow.
 
 `ide_run_task` does not take a command line. It takes the name of a task that was *discovered* in the project, so arbitrary shell execution is not an MCP tool. There is no shell: argv is built by the bridge and passed to `subprocess` without `shell=True`. Builds, tasks, LSP servers and approved MCP imports run under bubblewrap where bubblewrap is available; imported MCP servers and LSP servers have no network unless configured.
 
+---
+
 ## Configuration
 
 Policy is environment, not a config file the model can edit.
@@ -200,6 +301,8 @@ Clients should spawn the per-user launcher at `~/.local/bin/tim-mcp-bridge`
 `scripts/run_bridge.sh`, which sets `PYTHONPATH` and the policy defaults. Keep
 those in the launcher, not in client configs. For development, the repo
 `scripts/run_bridge.sh` works the same way.
+
+---
 
 ## Client setup
 
@@ -230,6 +333,8 @@ Desktop keeps its own approvals separately in `~/.freebuff/mcp.json`. That file 
 
 Checks the launcher, the installed per-user launcher and its no-write doctor, the real MCP handshake, the write policy in the client config, the IDE service and its bind address, and Freebuff's config. Exit code `0` means healthy.
 
+---
+
 ## Write access is off by default
 
 Writes are prepared, not enabled. When you *do* want a controlled target:
@@ -241,6 +346,8 @@ Writes are prepared, not enabled. When you *do* want a controlled target:
 ```
 
 Three independent gates then apply: write mode enabled, the project in `BRIDGE_WRITE_ALLOW`, and `approve=true` on the individual call. The toggle refuses to enable without the explicit flag, and never widens the scope.
+
+---
 
 ## Security model
 
@@ -264,6 +371,8 @@ Defences worth naming explicitly:
 - **Child processes get a minimal environment**, and server processes are only ever signalled if this bridge started them.
 - **Sizes are capped** (256 KiB read, 1 MiB write, 20 000 chars of output, 300 s task timeout) so a single call cannot exhaust the context window.
 
+---
+
 ## Testing
 
 ```bash
@@ -276,7 +385,7 @@ tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # bridge
 
 Both suites run on the standard library plus what the two requirement files declare. No mocks stand in for hardware or for the MCP transport.
 
-TypeScript and Rust checks do not apply: there is no TypeScript or Rust component in this repository.
+---
 
 ## Layout
 
@@ -299,11 +408,30 @@ TypeScript and Rust checks do not apply: there is no TypeScript or Rust componen
 │   ├── mcp_doctor.sh          # one-command health check
 │   └── mcp_write_toggle.sh    # controlled write access (off by default)
 ├── docs/WORKFLOW_GUIDE.md     # compact inspect → search → plan → run guide
+├── docs/images/               # pictures used in this README
 ├── docs/                      # security, install, adapter, editing and build docs
 ├── START_HERE.md              # operator guide: open, start, check, reconnect
 ├── FREEBUFF_MAINTENANCE_PROMPT.md
 └── AGENTS.md                  # how this repo is built and tested
 ```
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Doctor says `sandbox` failed | bubblewrap cannot see the interpreter, for example when the checkout is under `~/.config` | keep the checkout in a normal directory such as `/home/monolith/tim-mcp-bridge`; check `bwrap` is installed |
+| `python3 -m venv` fails with `ensurepip is not available` | the OS Python has no `python3-venv` package | use `uv` (`~/.local/bin/uv venv ...`) or install `python3-venv` with admin rights |
+| Desktop shortcut closes at once | `xterm` is not installed | use a terminal that exists (`ptyxis`, `gnome-terminal`) and keep the window open with `read -p` |
+| `ide_status` says `reachable: false` | IDE service stopped | `systemctl --user start tim-mcp-ide` |
+| Bridge answers `READ_ONLY` | read-only policy is on | see [Write access is off by default](#write-access-is-off-by-default) |
+| Bridge answers `APPROVAL_REQUIRED` | `approve=true` missing | repeat the call with `approve=true` |
+| Bridge answers `WRITE_SCOPE` | path outside the allowed project | edit inside `mcp-integration-test`, or widen `BRIDGE_WRITE_ALLOW` |
+| Port 8787 already in use | another process took it | `ss -ltnp` to find it, or set `IDE_PORT` in the service unit |
+| Freebuff shows no bridge tools | `tim-bridge` was not approved in Desktop | **Integrations → Custom → Review → Run it and show me its tools** |
+
+---
 
 ## Limitations
 
@@ -314,4 +442,4 @@ Being precise about what this does **not** do:
 - **Imported MCP servers are trusted operator code.** The bridge sandboxes them, filters secrets and limits writes to approved scope, but it does not audit their source. Configure only servers you trust; network access is off unless the config sets `network: true`.
 - **The legacy dev server shares the host network.** `ide_start_server` isolates files and secrets under bubblewrap, but it keeps host network so a dev server can listen on loopback. Prefer `build_preview_start` for static previews and `build_run` for checks.
 - **The MCP SDK range is pinned to tested 2.3.x.** The bridge uses a small compatibility adapter for dynamic imported tools; see `tim-mcp-bridge/src/bridge/sdk_compat.py`.
-- The IDE backend's Gemini chat panel is optional and separate from the MCP path; this repository's focus is the bridge, not the chat UI.
+- **The IDE backend's Gemini chat panel is optional** and separate from the MCP path; this repository's focus is the bridge, not the chat UI.
