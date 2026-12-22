@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from pathlib import Path
@@ -162,7 +163,7 @@ def test_build_server_survives_missing_prompt_support(
     assert set(SUPPORTED_TOOLS).issubset(server._tool_manager._tools)
     tool = server._tool_manager.get_tool("bridge_capabilities")
     assert tool is not None
-    payload = tool.fn()
+    payload = asyncio.run(tool.fn())
     assert payload["ok"] is True
     assert payload["prompts"] == []
     assert any("simulated prompt failure" in error for error in payload["sdk"]["errors"])

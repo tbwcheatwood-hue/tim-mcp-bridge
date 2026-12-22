@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -174,6 +174,10 @@ async def _bridge(
     write_allow: str = "cli_app,web_app,native_app",
     allowed_operations: str = "lint,format_check,type_check,test,build,package,preview",
     imports_config: Path | None = None,
+    operator_fixture: bool = True,
+    tool_groups: str | None = None,
+    operator_channel: str = "terminal",
+    elicitation_callback: Any = None,
 ):
     home = state.parent / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -188,18 +192,27 @@ async def _bridge(
         "BRIDGE_WRITE_ALLOW": write_allow,
         "BRIDGE_ALLOWED_OPERATIONS": allowed_operations,
         "BRIDGE_KILL_SWITCH": "false",
+        "BRIDGE_OPERATOR_CHANNEL": operator_channel,
         "BRIDGE_IDE_URL": "http://127.0.0.1:9",
     }
     if imports_config is not None:
         env["BRIDGE_MCP_IMPORTS_CONFIG"] = str(imports_config)
+    if tool_groups is not None:
+        env["BRIDGE_TOOL_GROUPS"] = tool_groups
+    args = ["-m", "bridge.server"]
+    if operator_fixture:
+        # Inject a bounded simulator in the test process only; no production bypass.
+        args = ["-c", "from bridge import command_engine; "
+                "command_engine.confirm_in_terminal = lambda *_: True; "
+                "from bridge.server import main; raise SystemExit(main())"]
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "bridge.server"],
+        args=args,
         cwd=str(workspace),
         env=env,
     )
     async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
+        async with ClientSession(read_stream, write_stream, elicitation_callback=elicitation_callback) as session:
             await asyncio.wait_for(session.initialize(), timeout=20.0)
             yield session
 
@@ -833,3 +846,67 @@ def test_committed_fixtures_stay_source_only() -> None:
         assert not (base / "slow_child.pid").exists()
         assert not list(base.rglob("__pycache__"))
         assert not list(base.rglob(".pytest_cache"))
+
+
+def test_module_groups_and_unattended_write_are_enforced_over_stdio(tmp_path: Path) -> None:
+    async def check() -> None:
+        workspace = tmp_path / "ws"
+        _copy_fixtures(workspace, "cli_app")
+        async with _bridge(
+            workspace, tmp_path / "group-state", tool_groups="workspace", operator_fixture=False
+        ) as session:
+            listed = {tool.name for tool in (await session.list_tools()).tools}
+            assert {"bridge_health", "ide_read_file"} <= listed
+            assert "build_run" not in listed and "ide_write_file" not in listed
+            health = await _call(session, "bridge_health")
+            assert set(health["supported_tools"]) == listed
+            result = await session.call_tool("ide_write_file", {"path": "cli_app/new.txt", "content": "x", "approve": True})
+            assert result.is_error
+        async with _bridge(workspace, tmp_path / "strict-state", operator_fixture=False) as session:
+            result = await _call(session, "ide_write_file", {"path": "cli_app/new.txt", "content": "x", "approve": True})
+            assert result["error"]["code"] == "OPERATOR_UNAVAILABLE"
+            assert not (workspace / "cli_app/new.txt").exists()
+
+    asyncio.run(check())
+
+
+def test_client_operator_approval_is_per_call_and_not_in_schema(tmp_path: Path) -> None:
+    async def check() -> None:
+        workspace = tmp_path / "ws"
+        _copy_fixtures(workspace, "cli_app")
+        decisions = iter(("decline", "accept", "cancel"))
+        prompts: list[str] = []
+
+        async def operator_fixture(_context: Any, params: Any) -> Any:
+            prompts.append(params.message)
+            assert params.requested_schema["properties"] == {}
+            return types.ElicitResult(action=next(decisions), content={})
+
+        async with _bridge(
+            workspace,
+            tmp_path / "client-operator-state",
+            operator_fixture=False,
+            operator_channel="client",
+            elicitation_callback=operator_fixture,
+        ) as session:
+            tools = (await session.list_tools()).tools
+            writer = next(tool for tool in tools if tool.name == "ide_write_file")
+            assert "bridge_operator_context" not in writer.input_schema["properties"]
+            args = {"path": "cli_app/operator-test.txt", "content": "fixture payload", "approve": True}
+            target = workspace / args["path"]
+            assert (await _call(session, "ide_write_file", {**args, "approve": False}))["error"]["code"] == "APPROVAL_REQUIRED"
+            assert prompts == []
+            assert (await _call(session, "ide_write_file", args))["error"]["code"] == "OPERATOR_DECLINED"
+            assert not target.exists()
+            assert (await _call(session, "ide_write_file", args))["ok"] is True
+            assert target.read_text() == "fixture payload"
+            assert (await _call(session, "ide_write_file", {**args, "content": "different"}))["error"]["code"] == "OPERATOR_DECLINED"
+            assert target.read_text() == "fixture payload"
+            assert len(prompts) == 3 and all("cli_app/operator-test.txt" in prompt for prompt in prompts)
+            assert all("fixture payload" not in prompt for prompt in prompts)
+        async with _bridge(
+            workspace, tmp_path / "no-capability-state", operator_fixture=False, operator_channel="client"
+        ) as session:
+            assert (await _call(session, "ide_write_file", args))["error"]["code"] == "OPERATOR_UNAVAILABLE"
+
+    asyncio.run(check())

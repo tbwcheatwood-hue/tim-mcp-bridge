@@ -1,134 +1,167 @@
 [
   {
     "name": "bridge_health",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "bridge_capabilities",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "system_status",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "ide_status",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "ide_list_projects",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_list_files",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_read_file",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_list_tasks",
-    "tier": "read"
+    "tier": "read",
+    "group": "build"
   },
   {
     "name": "ide_git_status",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_git_diff",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_read_output",
-    "tier": "read"
+    "tier": "read",
+    "group": "build"
   },
   {
     "name": "service_status",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "lm_studio_models",
-    "tier": "read"
+    "tier": "read",
+    "group": "core"
   },
   {
     "name": "ide_search_text",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_symbols",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_diagnostics",
-    "tier": "read"
+    "tier": "read",
+    "group": "workspace"
   },
   {
     "name": "ide_patch_preview",
-    "tier": "read"
+    "tier": "read",
+    "group": "editing"
   },
   {
     "name": "bridge_registry_list",
-    "tier": "read"
+    "tier": "read",
+    "group": "imports"
   },
   {
     "name": "bridge_registry_inspect",
-    "tier": "read"
+    "tier": "read",
+    "group": "imports"
   },
   {
     "name": "bridge_import_discover",
-    "tier": "read"
+    "tier": "read",
+    "group": "imports"
   },
   {
     "name": "bridge_registry_refresh",
-    "tier": "read"
+    "tier": "read",
+    "group": "imports"
   },
   {
     "name": "build_plan",
-    "tier": "read"
+    "tier": "read",
+    "group": "build"
   },
   {
     "name": "build_adapters",
-    "tier": "read"
+    "tier": "read",
+    "group": "build"
   },
   {
     "name": "ide_write_file",
-    "tier": "write"
+    "tier": "write",
+    "group": "editing"
   },
   {
     "name": "ide_run_task",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "build"
   },
   {
     "name": "ide_start_server",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "preview"
   },
   {
     "name": "ide_stop_server",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "preview"
   },
   {
     "name": "ide_patch_apply",
-    "tier": "write"
+    "tier": "write",
+    "group": "editing"
   },
   {
     "name": "ide_patch_undo",
-    "tier": "write"
+    "tier": "write",
+    "group": "editing"
   },
   {
     "name": "build_run",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "build"
   },
   {
     "name": "build_cancel",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "build"
   },
   {
     "name": "build_preview_start",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "preview"
   },
   {
     "name": "build_preview_stop",
-    "tier": "exec"
+    "tier": "exec",
+    "group": "preview"
   }
 ]

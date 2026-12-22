@@ -29,7 +29,7 @@ This project is a small, dependency-light answer to both: one stdio server that 
 
 - A **stdio MCP server** (`mcp` Python SDK). No HTTP listener, no database, no daemon — clients spawn it, speak JSON-RPC over stdin/stdout, and it exits.
 - **33 native tools** over the workspace: project discovery, bounded navigation/diagnostics, atomic multi-file patch preview/apply/undo, Git review, typed language adapters, plan/run/cancel/verify build workflow, loopback previews, operator-approved MCP imports, task discovery and execution, dev-server control, and loopback service probes.
-- **Read-only by default.** 23 tools are always available; 10 require both `approve=true` *and* a bridge started with coding mode enabled, further limited to an explicit write allowlist and named build operations.
+- **Read-only by default.** With all tool groups enabled, the 23 read tools are available. Ten write/execute tools also require coding mode, an allowed target or operation, `approve=true`, and a separate operator confirmation.
 - **Structured refusals.** A denied call returns `{"ok": false, "error": {"code": "READ_ONLY", ...}}` — the model reads a reason instead of guessing at an exception.
 - **An audit trail.** Every allow and deny is appended to `$BRIDGE_DATA_DIR/bridge_audit.jsonl`; every task run to `$BRIDGE_DATA_DIR/bridge_runs.jsonl`.
 - A **bundled read-only IDE** (FastAPI + a single HTML page) so you can watch the same tools being called from a UI, and a set of scripts that verify and operate the whole thing.
@@ -124,6 +124,46 @@ python3 -m venv .venv
 
 It binds to loopback only and refuses to start on any other host. With it running, `ide_status` reports reachable and the screenshots above are what you see.
 
+## Tool groups, schemas, and direct reads
+
+The stdio server and read-only CLI dispatch through the same typed command
+registry. The tool catalog uses the MCP SDK schemas generated from annotated
+Python handlers; there is no second hand-maintained argument schema.
+
+- `BRIDGE_TOOL_GROUPS` is an optional comma-separated allowlist. Valid groups:
+  `core`, `workspace`, `editing`, `build`, `preview`, `imports`.
+  Unset keeps all native tools visible for compatibility; an empty value keeps
+  only `core`. Core remains available in any configuration. An unknown group
+  fails startup. Disabled tools are not callable or advertised; when
+  `imports` is disabled the bridge does not discover or expose imported tools.
+  Groups select tools, not write authority.
+- `./scripts/run_bridge.sh --tool-catalog` prints the active native tools,
+  groups, permission tiers, and generated input schemas as JSON.
+- `printf '%s' '{"path":"README.md"}' | ./scripts/run_bridge.sh --call-read ide_read_file`
+  invokes one enabled native read command with JSON on stdin. This entry point
+  cannot call mutation or import commands.
+
+## Operator confirmation
+
+- **Default: terminal.** Write/execute calls require a foreground, line-input
+  controlling terminal. Confirm the one-time challenge there, not in chat or
+  MCP stdin. A denied, timed-out, or unavailable terminal never runs the call.
+- **Opt-in: client.** Set `BRIDGE_OPERATOR_CHANNEL=client` only for an MCP host
+  that reliably shows elicitation to a human operator and does not auto-accept.
+  Bridge requests a fresh accept/decline per call and fails closed if the host
+  cannot deliver it. The protocol cannot independently attest a human decision.
+  There is no fallback to model-provided flags, and a host's separate tool approval is
+  not a substitute for a Bridge elicitation.
+- Read-only tools and existing tool parameter names are unchanged. A GUI or
+  unattended host without a trusted elicitation path can still read, but cannot
+  write. Existing Agent Desk direct stdio write/undo and Freebuff elicitation
+  compatibility are not verified by this repository; do not switch them to an
+  auto-accepting host to regain writes.
+- Prompts identify the tool, workspace and known target fields, plus an argument
+  fingerprint; file content and unrecognized parameters are not printed. Review
+  the patch preview or command plan before requesting confirmation. Read-only,
+  kill-switch, scope, patch-staleness, and sandbox checks still apply.
+
 ## Tools
 
 The workspace root is whatever `BRIDGE_WORKSPACE` points at. Paths are always workspace-relative.
@@ -161,7 +201,7 @@ The server exposes an MCP prompt named `workflow_guide`; see
 [`docs/WORKFLOW_GUIDE.md`](docs/WORKFLOW_GUIDE.md) for the compact
 inspect → search → plan → edit → run → verify workflow.
 
-### Approval-gated — `approve=true` **and** writes enabled
+### Approval-gated — writes enabled, `approve=true`, and operator confirmation
 
 | Tool | Arguments | Effect |
 | --- | --- | --- |
@@ -240,7 +280,7 @@ Writes are prepared, not enabled. When you *do* want a controlled target:
 ./scripts/mcp_write_toggle.sh disable            # back to read-only
 ```
 
-Three independent gates then apply: write mode enabled, the project in `BRIDGE_WRITE_ALLOW`, and `approve=true` on the individual call. The toggle refuses to enable without the explicit flag, and never widens the scope.
+The write-mode toggle never widens the workspace scope. Project and operation allowlists still apply. On each side-effecting call, `approve=true` requests operator confirmation; it is not authorization.
 
 ## Security model
 
