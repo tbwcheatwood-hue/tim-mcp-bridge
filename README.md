@@ -85,10 +85,10 @@ This copy is installed and running on this machine:
 
 | Item | Path / value |
 | --- | --- |
-| Checkout | `/home/monolith/tim-mcp-bridge` |
-| Workspace root | `/home/monolith/tim-mcp-bridge` (`BRIDGE_WORKSPACE`) |
-| Bridge virtualenv | `/home/monolith/tim-mcp-bridge/tim-mcp-bridge/.venv` |
-| IDE backend virtualenv | `/home/monolith/tim-mcp-bridge/.venv` |
+| Checkout | `/home/monolith/JAWBS/tim-mcp-bridge` |
+| Workspace root | `/home/monolith/JAWBS/tim-mcp-bridge` (`BRIDGE_WORKSPACE`) |
+| Bridge virtualenv | `/home/monolith/JAWBS/tim-mcp-bridge/tim-mcp-bridge/.venv` |
+| IDE backend virtualenv | `/home/monolith/JAWBS/tim-mcp-bridge/.venv` |
 | Per-user launcher | `/home/monolith/.local/bin/tim-mcp-bridge` |
 | Per-user data dir | `/home/monolith/.local/share/tim-mcp-bridge` |
 | IDE backend | `http://127.0.0.1:8787` (loopback only) |
@@ -172,7 +172,7 @@ The tool runner executed `bridge_capabilities()` against the live bridge through
 [ OK ] capabilities: tools, resources, prompts
 [ OK ] tools/list: 33 tools
 [ OK ] bridge_health: live=LIVE simulated=False
-         ide_reachable=True read_only=True workspace=/home/monolith/tim-mcp-bridge
+         ide_reachable=True read_only=True workspace=/home/monolith/JAWBS/tim-mcp-bridge
 [ OK ] bridge_capabilities: live=LIVE simulated=False
          tools=33 read_only=True kill_switch=False
 [ OK ] ide_status: live=LIVE simulated=False
@@ -421,7 +421,7 @@ Both suites run on the standard library plus what the two requirement files decl
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Doctor says `sandbox` failed | bubblewrap cannot see the interpreter, for example when the checkout is under `~/.config` | keep the checkout in a normal directory such as `/home/monolith/tim-mcp-bridge`; check `bwrap` is installed |
+| Doctor says `sandbox` failed | bubblewrap cannot see the interpreter, for example when the checkout is under `~/.config` | keep the checkout in a normal directory such as `/home/monolith/JAWBS/tim-mcp-bridge`; check `bwrap` is installed |
 | `python3 -m venv` fails with `ensurepip is not available` | the OS Python has no `python3-venv` package | use `uv` (`~/.local/bin/uv venv ...`) or install `python3-venv` with admin rights |
 | Desktop shortcut closes at once | `xterm` is not installed | use a terminal that exists (`ptyxis`, `gnome-terminal`) and keep the window open with `read -p` |
 | `ide_status` says `reachable: false` | IDE service stopped | `systemctl --user start tim-mcp-ide` |
