@@ -7,7 +7,8 @@ on:
 
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,6 +16,20 @@ jobs:
           python-version: "3.14"
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Install verified Flutter SDK
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/flutter.tar.xz" \
+            https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz
+          echo "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678  $RUNNER_TEMP/flutter.tar.xz" | sha256sum --check -
+          tar -xJf "$RUNNER_TEMP/flutter.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Verify toolchains needed by required fixtures
+        run: |
+          flutter --version
+          dart --version
+          go version
+          node --version
+          cc --version
       - name: Install bridge dependencies
         run: |
           python3 -m venv tim-mcp-bridge/.venv
@@ -23,7 +38,13 @@ jobs:
         run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install -r requirements-ide.txt
+      - name: Verify required isolation and bridge interpreter
+        env:
+          BRIDGE_SANDBOX: bwrap
+          PYTHONPATH: tim-mcp-bridge/src
+        run: |
+          tim-mcp-bridge/.venv/bin/python -c 'from bridge.sandbox import probe_toolchain_sandbox; s = probe_toolchain_sandbox(); print(s); assert s["ok"], s'
       - name: Run IDE tests
-        run: .venv/bin/python -m pytest tests/ide_server -q
+        run: .venv/bin/python -m pytest tests/ide_server -q -rs
       - name: Run bridge tests
-        run: tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q
+        run: tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q -rs

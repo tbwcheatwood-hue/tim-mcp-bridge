@@ -178,11 +178,12 @@ async def _bridge(
     tool_groups: str | None = None,
     operator_channel: str = "terminal",
     elicitation_callback: Any = None,
+    path_env: str | None = None,
 ):
     home = state.parent / "home"
     home.mkdir(parents=True, exist_ok=True)
     env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "PATH": path_env if path_env is not None else os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(home),
         "PYTHONPATH": str(BRIDGE_SRC),
         "PYTHONUNBUFFERED": "1",
@@ -618,11 +619,17 @@ async def _missing_toolchain_and_broken_import(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    # Isolate tool discovery rather than depend on the runner lacking Go.
+    bin_only = tmp_path / "missing-go-bin"
+    bin_only.mkdir()
+    if bubblewrap := shutil.which("bwrap"):
+        (bin_only / "bwrap").symlink_to(Path(bubblewrap).resolve())
     async with _bridge(
         workspace,
         tmp_path / "import-state",
         write_allow="cli_app,go_app",
         imports_config=imports,
+        path_env=str(bin_only),
     ) as session:
         discover = await _call(session, "bridge_import_discover")
         assert discover.get("ok") is True, discover

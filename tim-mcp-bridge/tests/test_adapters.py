@@ -303,13 +303,15 @@ def test_flutter_fixture_real_widget_test_analysis_and_format(tmp_path: Path) ->
     assert {"lint", "format_check", "test", "build", "package"} <= set(by_op)
     assert by_op["test"].argv == ("flutter", "test")
     assert by_op["test"].downloads is True  # source fixture has no .dart_tool cache
-    assert registry.validate_task(by_op["test"]) == []
     entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "dart")
     if not (shutil.which("flutter") and shutil.which("dart")):
         assert entry["verification"]["flutter"] == VerificationStatus.MISSING_TOOLCHAIN.value
         assert not any(task.available for task in by_op.values() if task.operation in {"lint", "test", "build", "package"})
+        errors = registry.validate_task(by_op["test"])
+        assert errors and any("toolchain missing" in error for error in errors)
         pytest.skip("flutter/dart not installed")
 
+    assert registry.validate_task(by_op["test"]) == []
     test_result = _run_task(app, by_op["test"])
     assert test_result.returncode == 0, test_result.stdout + test_result.stderr
     assert "All tests passed" in test_result.stdout
@@ -331,14 +333,15 @@ def test_go_fixture_discovery_and_real_build_when_go_present(tmp_path: Path) -> 
     assert by_op["test"].argv == ("go", "test", "./...")
     assert by_op["package"].artifacts == ("dist/*",)
     entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "go")
-    if not (shutil.which("go") and shutil.which("gofmt")):
+    if not by_op["test"].available:
         assert entry["status"] == VerificationStatus.MISSING_TOOLCHAIN.value
         assert entry["verification"]["go"] == VerificationStatus.MISSING_TOOLCHAIN.value
         assert all(not task.available for task in by_op.values())
         errors = registry.validate_task(by_op["test"])
         assert errors and all("toolchain missing" in error for error in errors)
-        pytest.skip("go/gofmt not installed")
+        pytest.skip("usable Go toolchain not installed")
 
+    assert by_op["format_check"].available is bool(shutil.which("gofmt"))
     assert registry.validate_task(by_op["test"]) == []
     test_result = _run_task(app, by_op["test"])
     assert test_result.returncode == 0, test_result.stdout + test_result.stderr
@@ -748,3 +751,19 @@ def test_module_level_convenience_helpers(tmp_path: Path) -> None:
     report = catalog(workspace)
     assert report["workspace_root"] == str(workspace.resolve())
     assert any(item["id"] == "static-web" for item in report["adapters"])
+
+
+def test_go_with_broken_version_probe_is_not_reported_as_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, _ = _copy_fixture(tmp_path, "go_app")
+    bin_only = tmp_path / "bin"
+    bin_only.mkdir()
+    fake_go = bin_only / "go"
+    fake_go.write_text("#!/bin/sh\nprintf '%s\\n' 'Not a working Go toolchain' >&2\nexit 1\n")
+    fake_go.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_only))
+    registry = AdapterRegistry(workspace)
+    entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "go")
+    assert entry["status"] == VerificationStatus.MISSING_TOOLCHAIN.value
+    assert not registry.tasks("go_app", "build")[0].available

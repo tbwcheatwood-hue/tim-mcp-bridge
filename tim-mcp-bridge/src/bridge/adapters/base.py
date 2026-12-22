@@ -155,13 +155,12 @@ def probe_toolchain(
     returncode, stdout, stderr, error = _probe_cached(resolved, version_args, path_value, cwd_value)
     version = _version_line(stdout, stderr)
     detail = error
-    installed = True
+    installed = not require_success or (returncode == 0 and error is None)
     if returncode is not None and returncode != 0:
-        installed = False if require_success else True
         if detail is None:
             detail = version or f"version probe exited {returncode}"
-        if require_success:
-            version = None
+    if not installed:
+        version = None
     return ToolchainStatus(
         name=label,
         required=required,
