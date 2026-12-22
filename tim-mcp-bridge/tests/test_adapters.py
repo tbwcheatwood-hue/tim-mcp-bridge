@@ -314,7 +314,10 @@ def test_flutter_fixture_real_widget_test_analysis_and_format(tmp_path: Path) ->
     assert registry.validate_task(by_op["test"]) == []
     test_result = _run_task(app, by_op["test"])
     assert test_result.returncode == 0, test_result.stdout + test_result.stderr
-    assert "All tests passed" in test_result.stdout
+    # Flutter 3.50 changes its default runner summary in GitHub Actions.
+    # Still require the actual named test and a successful completion.
+    assert "renders fixture text" in test_result.stdout
+    assert ("All tests passed" in test_result.stdout or "1 test passed." in test_result.stdout)
     analyze_result = _run_task(app, by_op["lint"])
     assert analyze_result.returncode == 0, analyze_result.stdout + analyze_result.stderr
     format_result = _run_task(app, by_op["format_check"])
