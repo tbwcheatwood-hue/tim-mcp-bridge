@@ -59,6 +59,42 @@ EXPECTED_NATIVE_TOOLS = frozenset(
         "build_preview_start",
         "build_preview_stop",
         "build_adapters",
+        # Code intelligence.
+        "ide_index",
+        "ide_retrieve",
+        "ide_definitions",
+        "ide_references",
+        "ide_implementations",
+        "ide_dependencies",
+        # Lifecycle, toolchains, scaffolds and dependency preparation.
+        "ide_toolchains",
+        "ide_list_scaffolds",
+        "ide_scaffold_plan",
+        "ide_scaffold_apply",
+        "ide_dependency_plan",
+        "ide_prepare_dependencies",
+        # Durable async jobs.
+        "job_start",
+        "job_status",
+        "job_list",
+        "job_output",
+        "job_cancel",
+        "job_reconcile",
+        # Artifacts, previews and native launches.
+        "artifact_index",
+        "artifact_list",
+        "artifact_inspect",
+        "artifact_retrieve",
+        "artifact_preview_start",
+        "artifact_preview_stop",
+        "artifact_preview_list",
+        "native_launch",
+        "native_inspect",
+        "native_list",
+        "native_stop",
+        # Client compatibility catalog.
+        "bridge_profiles",
+        "bridge_tool_groups",
     }
 )
 

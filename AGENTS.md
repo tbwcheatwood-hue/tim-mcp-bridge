@@ -6,7 +6,7 @@ scripts, docs and runtime data live in this checkout. The project workspace
 
 ## Layout
 
-- `tim-mcp-bridge/` — Python stdio MCP server (33 tools), its virtualenv and
+- `tim-mcp-bridge/` — Python stdio MCP server (64 tools), its virtualenv and
   bridge tests.
 - `src/ide_server/` — FastAPI IDE backend and its MCP client.
 - `tests/ide_server/` — IDE backend tests.
@@ -22,8 +22,8 @@ scripts, docs and runtime data live in this checkout. The project workspace
 Run from `/home/livingroom/tim-mcp-bridge/github-main`:
 
 ```bash
-tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # 158 bridge tests
-.venv/bin/python -m pytest tests/ide_server -q                       # 88 IDE tests
+tim-mcp-bridge/.venv/bin/python -m pytest tim-mcp-bridge/tests -q   # 223 bridge tests
+.venv/bin/python -m pytest tests/ide_server -q                       # 83 IDE tests
 ./scripts/run_bridge.sh --selftest
 ./scripts/mcp_probe.py
 ./scripts/mcp_doctor.sh

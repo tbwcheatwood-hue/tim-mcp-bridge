@@ -159,6 +159,8 @@ class BuildTask:
     env: dict[str, str] = field(default_factory=dict)
     available: bool = True
     unavailable_reason: str | None = None
+    variant: str = "default"
+    target: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -170,6 +172,7 @@ class BuildTask:
             " ".join(_quote(a) for a in self.setup_argv) if self.setup_argv else None
         )
         data["operation"] = self.operation.value if isinstance(self.operation, Operation) else str(self.operation)
+        data["variant_id"] = self.variant
         return data
 
 

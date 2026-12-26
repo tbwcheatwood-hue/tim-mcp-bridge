@@ -112,3 +112,22 @@ and pytest are importable:
 - Read-only default remains unchanged for existing tools and new write tools.
 - No automatic git commit, push or deployment from bridge tools.
 - No live migration, live install modification or client config change.
+
+## 1.1 upgrade acceptance coverage
+
+`tests/test_upgrade_gates.py` adds direct checks for the 1.1 gates on real
+files and subprocesses: a 300 KB file read in bounded pages with an exact
+full-file SHA-256, a UTF-8 character split across the page boundary, a stale
+truncated-prefix hash rejected without modifying the file, targeted/diff edits
+that preserve untouched bytes/mode/CRLF and roll back, ambiguous/overlapping/
+malformed edits rejected, missing base hashes rejected, build variant selection
+with unknown-variant rejection and changed-plan/duplicate-plan rejection, a
+real failing project diagnosed, patched, retested and built, operator grant
+approval/revocation with read-only still enforced, scoped path/protected-file/
+execution refusals, and new tools wired through `build_server`.
+
+Additional module suites cover code intelligence, durable jobs, lifecycle and
+toolchains, grants, client profiles/wizard and artifacts/previews/native
+launches. Live model checks through LM Studio remain explicitly conditional
+and are reported as unavailable unless a real loaded model performs the
+reference cycle; see `tim-mcp-bridge/docs/REFERENCE_AGENT.md`.

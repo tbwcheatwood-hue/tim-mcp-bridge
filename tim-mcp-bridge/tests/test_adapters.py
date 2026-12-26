@@ -250,7 +250,10 @@ def test_rust_cargo_discovery_and_real_offline_build(tmp_path: Path) -> None:
     (app / "src" / "main.rs").write_text('fn main() { println!("rust ok"); }\n', encoding="utf-8")
 
     registry = AdapterRegistry(workspace)
-    listed = {task.operation: task for task in registry.tasks(project="rust_app")}
+    tasks = registry.tasks(project="rust_app")
+    build_variants = {task.variant: task for task in tasks if task.operation == "build"}
+    assert {"debug", "release"} <= set(build_variants)
+    listed = {task.operation: task for task in tasks if task.operation != "build" or task.variant == "debug"}
     assert set(listed) >= {"test", "build", "package", "lint", "format_check", "type_check"}
     assert listed["build"].artifacts == ("target/debug/rsoffline",)
     assert listed["build"].downloads is False
@@ -303,12 +306,12 @@ def test_flutter_fixture_real_widget_test_analysis_and_format(tmp_path: Path) ->
     assert {"lint", "format_check", "test", "build", "package"} <= set(by_op)
     assert by_op["test"].argv == ("flutter", "test")
     assert by_op["test"].downloads is True  # source fixture has no .dart_tool cache
-    assert registry.validate_task(by_op["test"]) == []
     entry = next(item for item in registry.catalog()["adapters"] if item["id"] == "dart")
     if not (shutil.which("flutter") and shutil.which("dart")):
         assert entry["verification"]["flutter"] == VerificationStatus.MISSING_TOOLCHAIN.value
         assert not any(task.available for task in by_op.values() if task.operation in {"lint", "test", "build", "package"})
         pytest.skip("flutter/dart not installed")
+    assert registry.validate_task(by_op["test"]) == []
 
     test_result = _run_task(app, by_op["test"])
     assert test_result.returncode == 0, test_result.stdout + test_result.stderr

@@ -28,11 +28,16 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from . import profiles as profile_catalog
 from . import sdk_compat
 from .adapters import AdapterRegistry
+from .artifacts import ArtifactService
 from .build_runner import BuildRunner
 from .contracts import Permission, ToolSpec
 from .editing import EditingService
+from .intelligence import IntelligenceService
+from .jobs import JobManager
+from .lifecycle import LifecycleService
 from .mcp_imports import (
     McpImportManager,
     import_discover,
@@ -89,14 +94,70 @@ def _ok(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "mode": "LIVE", "simulated": False, **payload}
 
 
+_RECOVERY_HINTS: dict[str, dict[str, Any]] = {
+    "STALE_PATCH": {
+        "hint": "Re-read the target with ide_read_file to get the current full_sha256, then preview again.",
+        "tool": "ide_read_file",
+    },
+    "EXPECTED_SHA256_REQUIRED": {
+        "hint": "Pass expected_sha256 from ide_read_file (full_sha256) for targeted edits, diffs or renames.",
+        "tool": "ide_read_file",
+    },
+    "AMBIGUOUS_EDIT": {
+        "hint": "Make old_text unique or set replace_all=true, or use start_line/end_line.",
+        "tool": "ide_patch_preview",
+    },
+    "OVERLAPPING_EDITS": {
+        "hint": "Split overlapping edits into non-overlapping ranges and preview again.",
+        "tool": "ide_patch_preview",
+    },
+    "TOOLCHAIN_MISSING": {
+        "hint": "Call ide_toolchains for missing tools and actionable installation plans.",
+        "tool": "ide_toolchains",
+    },
+    "VARIANT_NOT_FOUND": {
+        "hint": "Call build_plan or build_adapters to list available task variants for this operation.",
+        "tool": "build_plan",
+    },
+    "PLAN_CHANGED": {
+        "hint": "Manifest inputs changed after planning; call build_plan again for a fresh immutable plan.",
+        "tool": "build_plan",
+    },
+    "APPROVAL_REQUIRED": {
+        "hint": "Repeat with approve=true after operator review, or ask the operator for a scoped grant.",
+        "tool": "bridge_health",
+    },
+    "READ_ONLY": {
+        "hint": "The bridge is read-only; inspect with read tools or ask the operator to enable write mode.",
+        "tool": "bridge_health",
+    },
+    "PATH_DENIED": {
+        "hint": "Use a workspace-relative path inside an allowed project; protected files are refused.",
+        "tool": "ide_list_projects",
+    },
+    "WRITE_SCOPE": {
+        "hint": "Use a project listed in BRIDGE_WRITE_ALLOW; widen scope only through the operator.",
+        "tool": "bridge_health",
+    },
+    "PLAN_ALREADY_USED": {
+        "hint": "Create a new build plan with build_plan; each approved plan executes once.",
+        "tool": "build_plan",
+    },
+}
+
+
 def _error(tool: str, exc: BridgeError) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "ok": False,
         "mode": "LIVE",
         "simulated": False,
         "tool": tool,
         "error": {"code": exc.code, "message": exc.message},
     }
+    recovery = _RECOVERY_HINTS.get(exc.code)
+    if recovery:
+        payload["recovery"] = dict(recovery)
+    return payload
 
 
 def _unexpected(tool: str, exc: Exception) -> dict[str, Any]:
@@ -106,6 +167,7 @@ def _unexpected(tool: str, exc: Exception) -> dict[str, Any]:
         "simulated": False,
         "tool": tool,
         "error": {"code": "UNEXPECTED", "message": f"{exc.__class__.__name__}: {exc}"[:400]},
+        "recovery": {"hint": "Report the stable error message and tool name to the operator."},
     }
 
 
@@ -114,6 +176,7 @@ def _permissions_for(name: str) -> tuple[Permission, ...]:
         "ide_write_file",
         "ide_patch_apply",
         "ide_patch_undo",
+        "ide_scaffold_apply",
     }:
         return (Permission.WRITE,)
     if name in {
@@ -124,6 +187,13 @@ def _permissions_for(name: str) -> tuple[Permission, ...]:
         "build_cancel",
         "build_preview_start",
         "build_preview_stop",
+        "ide_prepare_dependencies",
+        "job_start",
+        "job_cancel",
+        "artifact_preview_start",
+        "artifact_preview_stop",
+        "native_launch",
+        "native_stop",
     }:
         return (Permission.EXECUTE, Permission.WRITE)
     return (Permission.READ,)
@@ -142,6 +212,16 @@ def _capabilities_for(name: str) -> tuple[str, ...]:
         return ("registry", "mcp-imports")
     if name.startswith("build_"):
         return ("build", "adapters", "workflow")
+    if name.startswith(("ide_index", "ide_retrieve", "ide_definitions", "ide_references", "ide_implementations", "ide_dependencies")):
+        return ("code-intelligence", "index", "navigation")
+    if name.startswith(("ide_scaffold", "ide_dependency", "ide_prepare_dependencies", "ide_toolchains", "ide_list_scaffolds")):
+        return ("lifecycle", "toolchains", "dependencies")
+    if name.startswith("job_"):
+        return ("jobs", "async-execution", "durability")
+    if name.startswith(("artifact_", "native_")):
+        return ("artifacts", "preview", "native-launch")
+    if name in {"bridge_profiles", "bridge_tool_groups"}:
+        return ("client-compatibility", "catalog")
     return ("workspace",)
 
 
@@ -163,6 +243,10 @@ def build_server(workspace: Workspace | None = None) -> Any:
     imports = McpImportManager(ws, registry)
     adapters = AdapterRegistry(ws.root)
     builder = BuildRunner(ws, adapters)
+    intelligence = IntelligenceService(ws, editing)
+    lifecycle = LifecycleService(ws)
+    artifacts = ArtifactService(ws)
+    jobs = JobManager(ws, builder)
 
     server = _MCPServer(
         name=BRIDGE_NAME,
@@ -395,9 +479,27 @@ def build_server(workspace: Workspace | None = None) -> Any:
         return _ok(ws.list_files(directory, depth))
 
     @register
-    def ide_read_file(path: str) -> dict[str, Any]:
-        """Read a UTF-8 text file from the workspace and return it with a SHA256."""
-        return _ok(ws.read_file(path))
+    def ide_read_file(
+        path: str,
+        offset: int = 0,
+        max_bytes: int | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a UTF-8 file with bounded pagination and an exact full-file SHA256."""
+        return _ok(
+            ws.read_file(
+                path,
+                offset=offset,
+                max_bytes=max_bytes,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+                cursor=cursor,
+            )
+        )
 
     @register
     def ide_list_tasks(project: str | None = None) -> dict[str, Any]:
@@ -519,9 +621,14 @@ def build_server(workspace: Workspace | None = None) -> Any:
         project: str | None = None,
         operation: str = "test",
         variant: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Show the validated command and working directory for an operation without executing."""
-        return _ok(builder.plan(project=project, operation=operation, variant=variant))
+        """Show an immutable validated build plan and exact task for an operation without executing."""
+        return _ok(
+            builder.plan(
+                project=project, operation=operation, variant=variant, task_id=task_id
+            )
+        )
 
     @register
     def build_run(
@@ -534,21 +641,28 @@ def build_server(workspace: Workspace | None = None) -> Any:
         max_runs: int | None = None,
         variant: str | None = None,
         run_id: str | None = None,
+        task_id: str | None = None,
+        plan_id: str | None = None,
     ) -> dict[str, Any]:
         """Run a typed adapter task with approval, isolation, output bounds and structured results."""
-        return _ok(
-            builder.run(
-                project=project,
-                operation=operation,
-                approve=approve,
-                timeout_seconds=timeout_seconds,
-                workflow_id=workflow_id,
-                budget_seconds=budget_seconds,
-                max_runs=max_runs,
-                variant=variant,
-                run_id=run_id,
-            )
+        result = builder.run(
+            project=project,
+            operation=operation,
+            approve=approve,
+            timeout_seconds=timeout_seconds,
+            workflow_id=workflow_id,
+            budget_seconds=budget_seconds,
+            max_runs=max_runs,
+            variant=variant,
+            run_id=run_id,
+            task_id=task_id,
+            plan_id=plan_id,
         )
+        try:
+            artifacts.record_build_result(result)
+        except Exception as exc:  # noqa: BLE001 - artifact indexing must not hide a run result
+            result = {**result, "artifact_index_error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        return _ok(result)
 
     @register
     def build_cancel(run_id: str, approve: bool = False) -> dict[str, Any]:
@@ -573,6 +687,408 @@ def build_server(workspace: Workspace | None = None) -> Any:
     def build_adapters(project: str | None = None) -> dict[str, Any]:
         """Report adapter contracts, toolchain probes, verification status and project tasks."""
         return _ok(builder.adapters_catalog(project))
+
+    # -- code intelligence ------------------------------------------------
+    @register
+    def ide_index(rebuild: bool = False) -> dict[str, Any]:
+        """Build or incrementally refresh a bounded repository index with files, hashes and module graph."""
+        return _ok(intelligence.index(rebuild=rebuild))
+
+    @register
+    def ide_retrieve(
+        query: str,
+        path: str | None = None,
+        max_files: int = 8,
+        max_chars: int = 16_000,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve bounded, relevant source chunks for a query instead of dumping whole files."""
+        return _ok(
+            intelligence.retrieve(
+                query, path=path, max_files=max_files, max_chars=max_chars, cursor=cursor
+            )
+        )
+
+    @register
+    def ide_definitions(
+        name: str,
+        path: str | None = None,
+        language: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Find definitions/symbols for an identifier, labeled AST or heuristic regex."""
+        return _ok(
+            intelligence.definitions(name, path=path, language=language, limit=limit)
+        )
+
+    @register
+    def ide_references(
+        name: str,
+        path: str | None = None,
+        limit: int = 200,
+        context_lines: int = 1,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """Find bounded references to an identifier across the workspace (heuristic labeled)."""
+        return _ok(
+            intelligence.references(
+                name,
+                path=path,
+                limit=limit,
+                context_lines=context_lines,
+                language=language,
+            )
+        )
+
+    @register
+    def ide_implementations(
+        name: str,
+        limit: int = 100,
+        path: str | None = None,
+    ) -> dict[str, Any]:
+        """Find heuristic implementations/subclasses for a type or interface name."""
+        return _ok(intelligence.implementations(name, limit=limit, path=path))
+
+    @register
+    def ide_dependencies(path: str | None = None) -> dict[str, Any]:
+        """Return the indexed module/dependency graph and import edges, with optional path scope."""
+        return _ok(intelligence.dependencies(path=path))
+
+    # -- toolchains, scaffolding and dependencies -------------------------
+    @register
+    def ide_toolchains(project: str | None = None) -> dict[str, Any]:
+        """Report installed/missing toolchains, verification levels and actionable install plans."""
+        return _ok(lifecycle.toolchain_report(project))
+
+    @register
+    def ide_list_scaffolds() -> dict[str, Any]:
+        """List deterministic project scaffold kinds with verification and toolchain requirements."""
+        return _ok(lifecycle.list_scaffolds())
+
+    @register
+    def ide_scaffold_plan(
+        kind: str,
+        destination: str,
+        project_name: str | None = None,
+        approve: bool = False,
+    ) -> dict[str, Any]:
+        """Plan deterministic project files with hashes and overwrite refusal; writes nothing."""
+        return _ok(
+            lifecycle.scaffold_plan(
+                kind=kind,
+                destination=destination,
+                project_name=project_name,
+                approve=approve,
+            )
+        )
+
+    @register
+    def ide_scaffold_apply(plan_id: str, approve: bool = False) -> dict[str, Any]:
+        """Apply a reviewed scaffold plan atomically inside the write scope. Needs approve=true."""
+        return _ok(lifecycle.scaffold_apply(plan_id=plan_id, approve=approve))
+
+    @register
+    def ide_dependency_plan(
+        project: str | None = None,
+        ecosystem: str | None = None,
+        allow_network: bool = False,
+    ) -> dict[str, Any]:
+        """Plan ecosystem dependency preparation, separating offline steps from network downloads."""
+        return _ok(
+            lifecycle.dependency_plan(
+                project=project, ecosystem=ecosystem, allow_network=allow_network
+            )
+        )
+
+    @register
+    def ide_prepare_dependencies(
+        plan_id: str,
+        approve: bool = False,
+        authorize_network: bool = False,
+    ) -> dict[str, Any]:
+        """Execute an approved dependency plan; network steps need explicit authorization."""
+        return _ok(
+            lifecycle.prepare_dependencies(
+                plan_id=plan_id,
+                approve=approve,
+                authorize_network=authorize_network,
+            )
+        )
+
+    # -- durable jobs ------------------------------------------------------
+    @register
+    def job_start(
+        project: str | None = None,
+        operation: str = "test",
+        approve: bool = False,
+        variant: str | None = None,
+        task_id: str | None = None,
+        plan_id: str | None = None,
+        timeout_seconds: int | None = None,
+        workflow_id: str | None = None,
+        run_id: str | None = None,
+        budget_seconds: int | None = None,
+        max_runs: int | None = None,
+    ) -> dict[str, Any]:
+        """Create or approve a durable async build job; approve=false stages it without executing."""
+        return _ok(
+            jobs.start(
+                project=project,
+                operation=operation,
+                approve=approve,
+                variant=variant,
+                task_id=task_id,
+                plan_id=plan_id,
+                timeout_seconds=timeout_seconds,
+                workflow_id=workflow_id,
+                run_id=run_id,
+                budget_seconds=budget_seconds,
+                max_runs=max_runs,
+            )
+        )
+
+    @register
+    def job_status(job_id: str) -> dict[str, Any]:
+        """Inspect one durable job's state, plan binding, process identity and result."""
+        return _ok(jobs.status(job_id))
+
+    @register
+    def job_list(limit: int = 50, project: str | None = None) -> dict[str, Any]:
+        """List durable jobs with bounded pagination and state summary."""
+        return _ok(jobs.list(limit=limit, project=project))
+
+    @register
+    def job_output(
+        job_id: str,
+        stream: str = "stdout",
+        offset: int = 0,
+        max_chars: int = 20_000,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read bounded, paginated live stdout/stderr from a durable job."""
+        return _ok(
+            jobs.output(
+                job_id, stream=stream, offset=offset, max_chars=max_chars, cursor=cursor
+            )
+        )
+
+    @register
+    def job_cancel(job_id: str, approve: bool = False) -> dict[str, Any]:
+        """Cancel a durable job with verified process-group cleanup. Needs approve=true."""
+        return _ok(jobs.cancel(job_id, approve=approve))
+
+    @register
+    def job_reconcile() -> dict[str, Any]:
+        """Reconcile interrupted jobs after restart; marks unknown outcomes honestly."""
+        return _ok(jobs.reconcile())
+
+    # -- artifacts, previews and native launches --------------------------
+    @register
+    def artifact_index() -> dict[str, Any]:
+        """Index artifact records from existing build runs into the searchable artifact store."""
+        return _ok(artifacts.index_existing_runs())
+
+    @register
+    def artifact_list(
+        query: str | None = None,
+        project: str | None = None,
+        operation: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Search indexed build artifacts with pagination and build fingerprints."""
+        return _ok(
+            artifacts.list_artifacts(
+                query=query,
+                project=project,
+                operation=operation,
+                limit=limit,
+                cursor=cursor,
+            )
+        )
+
+    @register
+    def artifact_inspect(
+        artifact_id: str | None = None, path: str | None = None
+    ) -> dict[str, Any]:
+        """Inspect one artifact: identity, current hash, changed state and build provenance."""
+        return _ok(artifacts.inspect_artifact(artifact_id=artifact_id, path=path))
+
+    @register
+    def artifact_retrieve(
+        path: str, offset: int = 0, max_bytes: int | None = None
+    ) -> dict[str, Any]:
+        """Retrieve artifact bytes in bounded pages with full and segment SHA256 identities."""
+        return _ok(
+            artifacts.retrieve_artifact(path=path, offset=offset, max_bytes=max_bytes)
+        )
+
+    @register
+    def artifact_preview_start(
+        directory: str | None = None,
+        port: int = 0,
+        approve: bool = False,
+    ) -> dict[str, Any]:
+        """Serve a verified build-output directory on loopback only. Needs approve=true."""
+        return _ok(
+            artifacts.preview_start(directory=directory, port=port, approve=approve)
+        )
+
+    @register
+    def artifact_preview_stop(preview_id: str, approve: bool = False) -> dict[str, Any]:
+        """Stop a bridge-started artifact preview server. Needs approve=true."""
+        return _ok(artifacts.preview_stop(preview_id=preview_id, approve=approve))
+
+    @register
+    def artifact_preview_list() -> dict[str, Any]:
+        """List active loopback artifact previews started by this bridge."""
+        return _ok(artifacts.list_previews())
+
+    @register
+    def native_launch(
+        path: str,
+        args: list[str] | None = None,
+        approve: bool = False,
+        timeout_seconds: int = 30,
+    ) -> dict[str, Any]:
+        """Launch a verified native build executable with bounded output. Needs approve=true."""
+        return _ok(
+            artifacts.launch_native(
+                path=path, args=args, approve=approve, timeout_seconds=timeout_seconds
+            )
+        )
+
+    @register
+    def native_inspect(launch_id: str) -> dict[str, Any]:
+        """Inspect a native launch: process state, stdout/stderr and actual result."""
+        return _ok(artifacts.inspect_native(launch_id))
+
+    @register
+    def native_list() -> dict[str, Any]:
+        """List native launches started by this bridge."""
+        return _ok(artifacts.list_native())
+
+    @register
+    def native_stop(launch_id: str, approve: bool = False) -> dict[str, Any]:
+        """Stop a bridge-launched native process group. Needs approve=true."""
+        return _ok(artifacts.stop_native(launch_id=launch_id, approve=approve))
+
+    # -- model-friendly catalog and client profiles -----------------------
+    @register
+    def bridge_tool_groups() -> dict[str, Any]:
+        """List task-specific tool groups so models can discover tools progressively."""
+        groups = {
+            "core": [
+                "bridge_health",
+                "bridge_capabilities",
+                "system_status",
+                "bridge_profiles",
+                "bridge_tool_groups",
+            ],
+            "workspace": [
+                "ide_status",
+                "ide_list_projects",
+                "ide_list_files",
+                "ide_git_status",
+                "ide_git_diff",
+                "ide_read_output",
+                "service_status",
+                "lm_studio_models",
+            ],
+            "navigation": [
+                "ide_search_text",
+                "ide_symbols",
+                "ide_diagnostics",
+                "ide_index",
+                "ide_retrieve",
+                "ide_definitions",
+                "ide_references",
+                "ide_implementations",
+                "ide_dependencies",
+            ],
+            "edit": [
+                "ide_read_file",
+                "ide_write_file",
+                "ide_patch_preview",
+                "ide_patch_apply",
+                "ide_patch_undo",
+            ],
+            "build": [
+                "ide_list_tasks",
+                "build_plan",
+                "build_run",
+                "build_cancel",
+                "build_adapters",
+                "build_preview_start",
+                "build_preview_stop",
+            ],
+            "jobs": [
+                "job_start",
+                "job_status",
+                "job_list",
+                "job_output",
+                "job_cancel",
+                "job_reconcile",
+            ],
+            "lifecycle": [
+                "ide_toolchains",
+                "ide_list_scaffolds",
+                "ide_scaffold_plan",
+                "ide_scaffold_apply",
+                "ide_dependency_plan",
+                "ide_prepare_dependencies",
+            ],
+            "artifacts": [
+                "artifact_index",
+                "artifact_list",
+                "artifact_inspect",
+                "artifact_retrieve",
+                "artifact_preview_start",
+                "artifact_preview_stop",
+                "artifact_preview_list",
+                "native_launch",
+                "native_inspect",
+                "native_list",
+                "native_stop",
+            ],
+            "registry": [
+                "bridge_registry_list",
+                "bridge_registry_inspect",
+                "bridge_import_discover",
+                "bridge_registry_refresh",
+            ],
+        }
+        listed = [name for names in groups.values() for name in names]
+        other = [name for name in SUPPORTED_TOOLS if name not in listed]
+        if other:
+            groups["other"] = other
+        return _ok(
+            {
+                "groups": [
+                    {
+                        "name": group,
+                        "count": len(names),
+                        "tools": list(names),
+                        "write_tools": [name for name in names if name in WRITE_TOOLS],
+                    }
+                    for group, names in groups.items()
+                ],
+                "total_tools": len(SUPPORTED_TOOLS),
+                "note": "Discover a group first, then call only the tools needed for the task.",
+            }
+        )
+
+    @register
+    def bridge_profiles(profile: str | None = None) -> dict[str, Any]:
+        """Show independently labeled MCP client setup profiles and their verification status."""
+        if profile is None:
+            return _ok(
+                {
+                    "profiles": profile_catalog.list_profiles(),
+                    "note": "LM Studio model serving is not an MCP client; see the lm-studio profile conditions.",
+                }
+            )
+        return _ok({"profile": profile_catalog.get_profile(profile)})
 
     # -- write / execute (approval gated) ----------------------------------
     @register

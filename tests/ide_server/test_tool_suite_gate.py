@@ -25,7 +25,7 @@ def test_tool_tiers_come_from_the_shared_bridge_manifest():
     manifest_path = REPO_ROOT / "tim-mcp-bridge/src/bridge/tools/manifest.json"
     assert TOOL_MANIFEST_PATH == manifest_path
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert len(entries) == 33
+    assert len(entries) == 64
     assert TOOL_TIERS == {entry["name"]: entry["tier"] for entry in entries}
 
 

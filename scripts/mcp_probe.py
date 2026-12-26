@@ -44,6 +44,14 @@ WRITE_TOOLS = frozenset(
         "build_cancel",
         "build_preview_start",
         "build_preview_stop",
+        "ide_scaffold_apply",
+        "ide_prepare_dependencies",
+        "job_start",
+        "job_cancel",
+        "artifact_preview_start",
+        "artifact_preview_stop",
+        "native_launch",
+        "native_stop",
     }
 )
 DEFAULT_STARTUP_TIMEOUT = 10.0

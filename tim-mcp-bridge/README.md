@@ -13,13 +13,16 @@ child process and speak JSON-RPC over stdin/stdout.
 
 | Path | Purpose |
 | --- | --- |
-| `src/bridge/server.py` | MCP tool surface (33 native tools plus selected imports) |
+| `src/bridge/server.py` | MCP tool surface (64 native tools plus selected imports) |
 | `src/bridge/editing.py` | Bounded search, symbols, diagnostics and safe patches |
+| `src/bridge/workspace.py` | Path scoping, policy, audit, paginated reads, task execution |
+| `src/bridge/intelligence.py`, `src/bridge/jobs.py` | Incremental code intelligence and durable async job runtime |
+| `src/bridge/lifecycle.py`, `src/bridge/artifacts.py` | Toolchains/scaffolds/dependencies and artifacts/previews/native launches |
+| `src/bridge/grants.py`, `src/bridge/profiles.py`, `src/bridge/wizard.py` | Scoped operator grants, client profiles and setup/doctor wizard |
 | `src/bridge/registry.py`, `src/bridge/mcp_imports.py` | Typed tool registry and approved MCP imports |
 | `src/bridge/build_runner.py`, `src/bridge/adapters/` | Typed build workflow and language adapters |
 | `src/bridge/permissions.py`, `src/bridge/sandbox.py` | Coding-mode policy and bubblewrap isolation |
 | `src/bridge/sdk_compat.py` | Capability checks around the MCP SDK surface |
-| `src/bridge/workspace.py` | Path scoping, policy, audit, task execution |
 | `../scripts/install_bridge.sh` | Per-user install, update, status, migration and rollback |
 | `scripts/run_bridge.sh` (repo root) | Launcher every client is configured to spawn |
 | `tests/` | Contract tests: real files, real subprocesses |
@@ -62,14 +65,22 @@ Read-only (always available):
 `lm_studio_models`, `ide_search_text`, `ide_symbols`, `ide_diagnostics`,
 `ide_patch_preview`, `bridge_registry_list`, `bridge_registry_inspect`,
 `bridge_import_discover`, `bridge_registry_refresh`, `build_plan`,
-`build_adapters`
+`build_adapters`, `ide_index`, `ide_retrieve`, `ide_definitions`,
+`ide_references`, `ide_implementations`, `ide_dependencies`, `ide_toolchains`,
+`ide_list_scaffolds`, `ide_scaffold_plan`, `ide_dependency_plan`, `job_status`,
+`job_list`, `job_output`, `job_reconcile`, `artifact_index`, `artifact_list`,
+`artifact_inspect`, `artifact_retrieve`, `artifact_preview_list`,
+`native_inspect`, `native_list`, `bridge_profiles`, `bridge_tool_groups`
 
 Write/execute (need `approve=true`, `BRIDGE_READ_ONLY=false`, explicit
 `BRIDGE_WRITE_ALLOW` scope and named `BRIDGE_ALLOWED_OPERATIONS` where relevant):
 
 `ide_write_file`, `ide_run_task`, `ide_start_server`, `ide_stop_server`,
-`ide_patch_apply`, `ide_patch_undo`, `build_run`, `build_cancel`,
-`build_preview_start`, `build_preview_stop`
+`ide_patch_apply`, `ide_patch_undo`, `ide_scaffold_apply`,
+`ide_prepare_dependencies`, `build_run`, `build_cancel`,
+`build_preview_start`, `build_preview_stop`, `job_start`, `job_cancel`,
+`artifact_preview_start`, `artifact_preview_stop`, `native_launch`,
+`native_stop`
 
 ## Workflow guide
 
@@ -85,7 +96,12 @@ missing; dynamic imported tools report a clear compatibility error.
 
 See `docs/CLIENT_SETUP.md` for generic stdio setup, `docs/TOOLKIT_QA.md` for
 end-to-end checks, and the focused docs under `docs/` for editing, imports,
-build workflow, adapters and permissions.
+build workflow, adapters and permissions. Upgrade and client integration
+guides are in `docs/UPGRADE_1_1.md`, `docs/MIGRATION_GUIDE.md`,
+`docs/CLIENT_PROFILES.md`, `docs/REFERENCE_AGENT.md` and
+`docs/UPGRADE_ROLLBACK_LINUX.md`, with the setup/doctor wizard at
+`scripts/bridge_setup_wizard.py` and the LM Studio harness at
+`scripts/lmstudio_reference_agent.py`.
 
 ## Policy
 

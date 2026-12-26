@@ -158,7 +158,7 @@ def test_build_server_survives_missing_prompt_support(
 
     monkeypatch.setattr(sdk_compat, "register_prompt", fail_prompt)
     server = build_server(workspace)
-    assert len(SUPPORTED_TOOLS) == 33
+    assert len(SUPPORTED_TOOLS) == 64
     assert set(SUPPORTED_TOOLS).issubset(server._tool_manager._tools)
     tool = server._tool_manager.get_tool("bridge_capabilities")
     assert tool is not None

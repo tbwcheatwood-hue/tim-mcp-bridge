@@ -34,7 +34,7 @@ from urllib.request import Request, urlopen
 from .permissions import allowed_operations, require_operation, safe_child_env
 from .sandbox import SandboxError, prepare_command, sandbox_status
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BRIDGE_NAME = "tim-mcp-bridge"
 
 SKIP_DIRS = frozenset(
@@ -70,6 +70,8 @@ PROJECT_MARKERS = (
 )
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_READ_BYTES = 262_144
+MAX_READ_LINES = 2_000
+DEFAULT_READ_LINES = 400
 MAX_WRITE_BYTES = 1_048_576
 MAX_TREE_ENTRIES = 300
 MAX_TREE_DEPTH = 4
@@ -108,6 +110,53 @@ class BridgeError(Exception):
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(low, min(parsed, high))
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash a full file with bounded memory; size does not affect the result."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _decode_utf8_segment(data: bytes, *, offset: int = 0) -> tuple[str, int]:
+    """Decode a byte segment, trimming an incomplete final code point.
+
+    A split at a valid UTF-8 boundary is never reported as a binary file.
+    Returns (text, consumed_bytes).
+    """
+    if not data:
+        return "", 0
+    try:
+        return data.decode("utf-8"), len(data)
+    except UnicodeDecodeError as exc:
+        if exc.reason == "unexpected end of data" or exc.end == len(data):
+            # An incomplete multi-byte sequence at the segment end is a pagination
+            # boundary, not corrupt data. Trim back to the last full character.
+            if exc.reason == "unexpected end of data":
+                try:
+                    return data[: exc.start].decode("utf-8"), exc.start
+                except UnicodeDecodeError:
+                    pass
+        if offset > 0 and exc.start == 0:
+            raise BridgeError(
+                f"offset {offset} is not on a UTF-8 character boundary",
+                "INVALID_ARGUMENT",
+            ) from None
+        raise BridgeError(
+            "file is not UTF-8 text (binary or invalid encoding)",
+            "BINARY_FILE",
+        ) from None
 
 
 def _truthy(value: str | None, default: bool) -> bool:
@@ -573,14 +622,49 @@ class Workspace:
                 "READ_ONLY",
             )
 
-    def _require_approval(self, tool: str, approve: bool, target: str) -> None:
+    def _require_approval(self, tool: str, approve: bool, target: str, **context: Any) -> None:
         if not approve:
-            self._audit(tool, "DENY", {"code": "APPROVAL_REQUIRED", "target": target})
+            grant_result: dict[str, Any] = {"allowed": False}
+            try:
+                from .grants import GrantManager
+
+                project = context.get("project")
+                if not project:
+                    parts = [part for part in str(target).split("/") if part and part != "."]
+                    project = parts[0] if parts else "."
+                grant_result = GrantManager(self).authorize_or_error(
+                    tool,
+                    target,
+                    project=str(project),
+                    operation=context.get("operation"),
+                    plan_id=context.get("plan_id"),
+                    plan_fingerprint=context.get("plan_fingerprint"),
+                    patch_id=context.get("patch_id"),
+                    task_id=context.get("task_id"),
+                    required_seconds=context.get("required_seconds"),
+                )
+            except Exception:  # noqa: BLE001 - grants fail closed
+                grant_result = {"allowed": False, "code": "GRANT_MALFORMED"}
+            if grant_result.get("allowed"):
+                self._audit(
+                    tool,
+                    "ALLOW",
+                    {
+                        "target": target,
+                        "grant_id": grant_result.get("grant_id"),
+                        "approval_source": "operator-grant",
+                    },
+                )
+                return
+            details: dict[str, Any] = {"code": "APPROVAL_REQUIRED", "target": target}
+            if grant_result.get("code"):
+                details["grant_code"] = grant_result.get("code")
+            self._audit(tool, "DENY", details)
             raise BridgeError(
                 f"{tool} changes the machine; repeat the call with approve=true to allow {target}",
                 "APPROVAL_REQUIRED",
             )
-        self._audit(tool, "ALLOW", {"target": target})
+        self._audit(tool, "ALLOW", {"target": target, "approval_source": "caller"})
 
     # -- path scoping --------------------------------------------------------
     def resolve(self, raw: str | None) -> Path:
@@ -606,7 +690,7 @@ class Workspace:
         rel = path.relative_to(self.root)
         return "." if str(rel) == "." else rel.as_posix()
 
-    def _require_write_scope(self, tool: str, path: Path, approve: bool) -> None:
+    def _require_write_scope(self, tool: str, path: Path, approve: bool, **context: Any) -> None:
         self._require_live(tool, write=True)
         rel = path.relative_to(self.root).parts
         if not rel:
@@ -617,37 +701,203 @@ class Workspace:
                 "writes are limited to: " + ", ".join(self.write_allow),
                 "WRITE_SCOPE",
             )
-        self._require_approval(tool, approve, self.relative(path))
+        self._require_approval(tool, approve, self.relative(path), project=rel[0], **context)
 
     # -- read-only tools -----------------------------------------------------
-    def read_file(self, path: str) -> dict[str, Any]:
+    def read_file(
+        self,
+        path: str,
+        offset: int = 0,
+        max_bytes: int | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Read a UTF-8 text file in bounded pages with an exact full-file hash.
+
+        Small files keep the original response shape (full content, sha256 of
+        the whole file, truncated=false). Large files are paginated by byte
+        offset or line range; ``sha256``/``full_sha256`` always identify the
+        complete file, while ``segment_sha256`` identifies the returned page.
+        """
         self._require_live("ide_read_file", write=False)
         target = self.resolve(path)
         if not target.is_file():
             raise BridgeError(f"not a file: {self.relative(target)}", "NOT_A_FILE")
         size = target.stat().st_size
-        with target.open("rb") as handle:
-            blob = handle.read(MAX_READ_BYTES + 1)
-        truncated = len(blob) > MAX_READ_BYTES
-        blob = blob[:MAX_READ_BYTES]
-        try:
-            text = blob.decode("utf-8")
-        except UnicodeDecodeError:
+        rel = self.relative(target)
+
+        cursor_offset: int | None = None
+        cursor_line: int | None = None
+        if cursor is not None:
+            if not isinstance(cursor, str) or not cursor.strip():
+                raise BridgeError("cursor must be a non-empty string", "INVALID_ARGUMENT")
+            raw_cursor = cursor.strip()
+            if raw_cursor.startswith("bytes:"):
+                try:
+                    cursor_offset = int(raw_cursor.split(":", 1)[1])
+                except ValueError:
+                    raise BridgeError("invalid byte cursor", "INVALID_ARGUMENT") from None
+            elif raw_cursor.startswith("line:"):
+                try:
+                    cursor_line = int(raw_cursor.split(":", 1)[1])
+                except ValueError:
+                    raise BridgeError("invalid line cursor", "INVALID_ARGUMENT") from None
+            else:
+                raise BridgeError("cursor must look like bytes:<n> or line:<n>", "INVALID_ARGUMENT")
+
+        line_mode = any(value is not None for value in (start_line, end_line, max_lines, cursor_line))
+        if line_mode and (offset or cursor_offset):
             raise BridgeError(
-                f"{self.relative(target)} is not UTF-8 text (binary file, {size} bytes)",
-                "BINARY_FILE",
-            ) from None
+                "use either a byte offset/cursor or a line range, not both",
+                "INVALID_ARGUMENT",
+            )
+        if offset is None or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise BridgeError("offset must be a non-negative integer", "INVALID_ARGUMENT")
+        if cursor_offset is not None:
+            if cursor_offset < 0:
+                raise BridgeError("cursor offset must be non-negative", "INVALID_ARGUMENT")
+            offset = cursor_offset
+        if offset > size:
+            raise BridgeError(
+                f"offset {offset} is past the end of {rel} ({size} bytes)",
+                "INVALID_ARGUMENT",
+            )
+        byte_limit = _clamp_int(max_bytes, 1, MAX_READ_BYTES, MAX_READ_BYTES)
+        full_sha = _sha256_file(target)
+
+        start_off = 0
+        end_off = size
+        requested_start_line: int | None = None
+        requested_end_line: int | None = None
+        if line_mode:
+            start_line_value = start_line if start_line is not None else cursor_line
+            if start_line_value is None:
+                start_line_value = 1
+            if not isinstance(start_line_value, int) or isinstance(start_line_value, bool) or start_line_value < 1:
+                raise BridgeError("start_line must be a positive integer", "INVALID_ARGUMENT")
+            if end_line is not None and (
+                not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < 1
+            ):
+                raise BridgeError("end_line must be a positive integer", "INVALID_ARGUMENT")
+            if end_line is not None and end_line < start_line_value:
+                raise BridgeError("end_line must not be before start_line", "INVALID_ARGUMENT")
+            requested_start_line = start_line_value
+            requested_end_line = end_line
+            with target.open("rb") as handle:
+                line_no = 0
+                while line_no < start_line_value - 1:
+                    line = handle.readline()
+                    if not line:
+                        break
+                    line_no += 1
+                start_off = handle.tell()
+                if start_line_value > 1 and line_no < start_line_value - 1:
+                    start_off = size
+                if end_line is not None:
+                    while line_no < end_line:
+                        line = handle.readline()
+                        if not line:
+                            break
+                        line_no += 1
+                    end_off = handle.tell()
+                else:
+                    line_cap = _clamp_int(max_lines, 1, MAX_READ_LINES, DEFAULT_READ_LINES)
+                    while line_no < start_line_value - 1 + line_cap:
+                        line = handle.readline()
+                        if not line:
+                            break
+                        line_no += 1
+                    end_off = handle.tell()
+            with target.open("rb") as handle:
+                handle.seek(start_off)
+                available = max(0, end_off - start_off)
+                blob = handle.read(min(byte_limit, available))
+        else:
+            start_off = offset
+            with target.open("rb") as handle:
+                handle.seek(offset)
+                blob = handle.read(min(byte_limit, max(0, size - offset)))
+
+        try:
+            text, consumed = _decode_utf8_segment(blob, offset=start_off)
+        except BridgeError as exc:
+            if exc.code == "BINARY_FILE":
+                raise BridgeError(
+                    f"{rel} is not UTF-8 text (binary file, {size} bytes)",
+                    "BINARY_FILE",
+                ) from None
+            raise
+        segment_end = start_off + consumed
+        has_more = segment_end < size
+        truncated = not (start_off == 0 and segment_end == size)
+        next_offset = segment_end if has_more else None
+        next_cursor = f"bytes:{next_offset}" if next_offset is not None else None
+        first_line = 1
+        if line_mode:
+            first_line = requested_start_line or 1
+        elif start_off:
+            # Count newlines in the skipped prefix with bounded streaming.
+            newline_count = 0
+            with target.open("rb") as handle:
+                remaining = start_off
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    newline_count += chunk.count(b"\n")
+                    remaining -= len(chunk)
+            first_line = newline_count + 1
+        segment_lines = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+        last_line = first_line + segment_lines - 1 if segment_lines else first_line
+        total_lines = 0
+        with target.open("rb") as handle:
+            last_byte = b""
+            for chunk in iter(lambda: handle.read(65536), b""):
+                total_lines += chunk.count(b"\n")
+                last_byte = chunk[-1:]
+        if size and last_byte != b"\n":
+            total_lines += 1
+        next_start_line = None
+        if has_more:
+            next_start_line = last_line + (1 if text.endswith("\n") else 0)
+            if not text.endswith("\n") and segment_lines:
+                next_start_line = last_line
         result = {
-            "path": self.relative(target),
+            "path": rel,
             "absolute_path": str(target),
             "bytes": size,
-            "lines": text.count("\n") + (0 if text.endswith("\n") else 1 if text else 0),
-            "sha256": hashlib.sha256(blob).hexdigest(),
+            "lines": segment_lines,
+            "total_lines": total_lines,
+            "sha256": full_sha,
+            "full_sha256": full_sha,
+            "segment_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "truncated": truncated,
             "content": text,
+            "encoding": "utf-8",
+            "file_identity": "full-file-sha256",
+            "segment_identity": "segment-sha256",
+            "range": {
+                "start_offset": start_off,
+                "end_offset": segment_end,
+                "start_line": first_line,
+                "end_line": last_line,
+                "requested_start_line": requested_start_line,
+                "requested_end_line": requested_end_line,
+                "max_bytes": byte_limit,
+            },
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "next_cursor": next_cursor,
+            "next_start_line": next_start_line,
             "read_at": utc_now(),
         }
-        self._audit("ide_read_file", "ALLOW", {"path": result["path"], "bytes": size})
+        self._audit(
+            "ide_read_file",
+            "ALLOW",
+            {"path": rel, "bytes": size, "range": [start_off, segment_end], "truncated": truncated},
+        )
         return result
 
     def list_files(self, directory: str | None = None, depth: int = 1) -> dict[str, Any]:

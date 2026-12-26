@@ -358,35 +358,52 @@ class NodeAdapter(BaseAdapter):
             "preview": ("preview", "dev", "serve"),
         }
         tasks: list[BuildTask] = []
+        script_names = [str(name) for name in raw_scripts if isinstance(raw_scripts.get(name), str)]
         for operation, candidates in mapping.items():
-            chosen = next((name for name in candidates if isinstance(raw_scripts.get(name), str)), None)
-            if chosen is None:
-                continue
-            body = str(raw_scripts[chosen])
-            downloads = bool(re.search(r"\b(install|ci|fetch|download|pub\s+get)\b", body, re.I))
-            artifacts = (
-                ("dist/**/*", "dist/*", "build/**/*", "build/*")
-                if operation in {"build", "package"}
-                else ()
-            )
-            tasks.append(
-                make_task(
-                    adapter_id=self.id,
-                    project=project,
-                    project_dir=project_dir,
-                    operation=operation,
-                    label=f"{manager} run {chosen}",
-                    argv=script_argv(chosen),
-                    task_suffix=f"{operation}-{chosen}",
-                    source=f"package.json#scripts.{chosen}",
-                    trusted=False,
-                    downloads=downloads,
-                    timeout_seconds=180,
-                    artifacts=artifacts,
-                    available=manager_ok,
-                    unavailable_reason=reason,
+            matched: list[str] = []
+            for preferred in candidates:
+                ordered = [preferred] + sorted(
+                    name
+                    for name in script_names
+                    if name != preferred
+                    and (
+                        name.startswith(preferred + ":")
+                        or name.startswith(preferred + "-")
+                    )
                 )
-            )
+                for name in ordered:
+                    if name in script_names and name not in matched:
+                        matched.append(name)
+            if not matched:
+                continue
+            for chosen in matched:
+                body = str(raw_scripts[chosen])
+                downloads = bool(re.search(r"\b(install|ci|fetch|download|pub\s+get)\b", body, re.I))
+                artifacts = (
+                    ("dist/**/*", "dist/*", "build/**/*", "build/*")
+                    if operation in {"build", "package"}
+                    else ()
+                )
+                tasks.append(
+                    make_task(
+                        adapter_id=self.id,
+                        project=project,
+                        project_dir=project_dir,
+                        operation=operation,
+                        label=f"{manager} run {chosen}",
+                        argv=script_argv(chosen),
+                        task_suffix=f"{operation}-{chosen}",
+                        source=f"package.json#scripts.{chosen}",
+                        trusted=False,
+                        downloads=downloads,
+                        timeout_seconds=180,
+                        artifacts=artifacts,
+                        available=manager_ok,
+                        unavailable_reason=reason,
+                        variant=chosen,
+                        target=project,
+                    )
+                )
         if not any(task.operation == "type_check" for task in tasks) and (project_dir / "tsconfig.json").is_file():
             tsc_status = next((item for item in toolchains if item.name == "tsc"), None)
             tsc_ok = bool(tsc_status and tsc_status.installed and manager_ok)
@@ -500,22 +517,48 @@ class CargoAdapter(BaseAdapter):
         ):
             available = bool(core_ok and by_name.get(need) and by_name[need].installed)
             reason = base_reason or (None if available else f"{need} not installed")
-            tasks.append(
-                make_task(
-                    adapter_id=self.id,
-                    project=project,
-                    project_dir=project_dir,
-                    operation=operation,
-                    label=f"Cargo {operation.replace('_', ' ')}",
-                    argv=argv_template,
-                    source="Cargo.toml",
-                    trusted=not (project_dir / "build.rs").is_file(),
-                    downloads=downloads and operation in {"type_check", "test", "build", "package"},
-                    available=available,
-                    unavailable_reason=reason,
-                    **extra,
+            variants: list[tuple[str, tuple[str, ...], dict[str, Any]]] = [
+                ("default", argv_template, dict(extra))
+            ]
+            if operation == "build":
+                variants = [
+                    (
+                        "debug",
+                        argv_template,
+                        {"artifacts": artifacts, "target": "debug"},
+                    ),
+                    (
+                        "release",
+                        ("cargo", "build", "--release"),
+                        {
+                            "artifacts": (
+                                (f"target/release/{bins[0]}",)
+                                if bins
+                                else ("target/release/*",)
+                            ),
+                            "target": "release",
+                        },
+                    ),
+                ]
+            for variant_name, variant_argv, variant_extra in variants:
+                tasks.append(
+                    make_task(
+                        adapter_id=self.id,
+                        project=project,
+                        project_dir=project_dir,
+                        operation=operation,
+                        label=f"Cargo {operation.replace('_', ' ')}"
+                        + (f" ({variant_name})" if variant_name != "default" else ""),
+                        argv=variant_argv,
+                        source="Cargo.toml",
+                        trusted=not (project_dir / "build.rs").is_file(),
+                        downloads=downloads and operation in {"type_check", "test", "build", "package"},
+                        available=available,
+                        unavailable_reason=reason,
+                        variant=variant_name,
+                        **variant_extra,
+                    )
                 )
-            )
         return tasks
 
 

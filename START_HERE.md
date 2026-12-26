@@ -24,7 +24,7 @@ cd /home/livingroom/tim-mcp-bridge/github-main
 ```
 Antigravity ──┐
              ├──> tim-bridge (MCP, stdio) ──> /home/livingroom/JAWBS
-Freebuff  ───┘        33 tools                  (files, git, tasks, servers)
+Freebuff  ───┘        64 tools                  (files, git, code intelligence, builds, jobs, artifacts)
                                     │
                                     └──> MCP IDE backend  http://127.0.0.1:8787
 ```
@@ -103,7 +103,7 @@ cd /home/livingroom/tim-mcp-bridge/github-main
 
 The last line must be `RESULT: handshake, discovery and every call succeeded`.
 It spawns the bridge exactly like Antigravity does, runs the MCP handshake, lists all
-33 tools and calls the read-only ones. Every value it prints came off the wire.
+64 tools and calls the read-only ones. Every value it prints came off the wire.
 
 ---
 
@@ -254,7 +254,7 @@ approve it once in the UI.
 4. Ask in a chat: *"Use the tim-bridge MCP tool bridge_health and show the
    result."*
 
-Freebuff's agent does not see all 33 tools at once: it has `search_mcp_tools`
+Freebuff's agent does not see all 64 tools at once: it has `search_mcp_tools`
 to find a tool by description and `call_mcp_tool` to invoke one, and it re-checks
 the permission on every call. Asking in plain language works.
 

@@ -369,7 +369,10 @@ def prepare_command(
             candidate = executable if executable.is_absolute() else work_dir / executable
             try:
                 if candidate.exists():
-                    normalized_argv[0] = str(candidate.resolve())
+                    # Canonicalize the parent directory, but keep the final name
+                    # as a symlink. Resolving a venv interpreter to /usr/bin/python
+                    # loses pyvenv.cfg, so the venv packages disappear.
+                    normalized_argv[0] = str(candidate.parent.resolve() / candidate.name)
             except OSError:
                 pass
 

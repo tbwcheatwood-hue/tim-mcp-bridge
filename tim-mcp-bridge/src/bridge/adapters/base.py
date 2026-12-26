@@ -272,10 +272,15 @@ def make_task(
     env: dict[str, str] | None = None,
     available: bool = True,
     unavailable_reason: str | None = None,
+    variant: str = "default",
+    target: str | None = None,
 ) -> BuildTask:
     op = operation.value if isinstance(operation, Operation) else str(operation)
     suffix = task_suffix or re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-").lower() or "default"
+    variant_id = str(variant or "default")
     task_id = f"{adapter_id}:{op}:{suffix}"
+    if variant_id != "default":
+        task_id = f"{task_id}:{variant_id}"
     require = (not trusted or downloads) if requires_approval is None else requires_approval
     rel = project_dir.as_posix()
     if project == ".":
@@ -298,6 +303,8 @@ def make_task(
         env=dict(env or {}),
         available=bool(available),
         unavailable_reason=unavailable_reason,
+        variant=variant_id,
+        target=target,
     )
 
 

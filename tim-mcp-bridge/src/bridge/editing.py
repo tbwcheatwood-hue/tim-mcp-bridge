@@ -1546,6 +1546,206 @@ class EditingService:
             return diff[:MAX_DIFF_CHARS] + "\n... diff truncated ...\n"
         return diff
 
+    def _apply_targeted_edits(self, old_text: str, edits: Any, rel: str) -> str:
+        """Apply exact line-range or unique old_text replacements in memory.
+
+        Overlapping, ambiguous or out-of-range edits are rejected before any
+        file is touched. Untouched lines stay byte-for-byte identical.
+        """
+        if not isinstance(edits, list) or not edits:
+            raise BridgeError(f"edits for {rel} must be a non-empty list", "INVALID_ARGUMENT")
+        lines = old_text.splitlines(keepends=True)
+        line_count = len(lines)
+        line_starts = [0]
+        for line in lines:
+            line_starts.append(line_starts[-1] + len(line))
+        resolved: list[dict[str, Any]] = []
+        for index, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                raise BridgeError(
+                    f"edit {index} for {rel} must be an object",
+                    "INVALID_ARGUMENT",
+                )
+            has_old = "old_text" in edit
+            has_range = "start_line" in edit or "end_line" in edit
+            if has_old and has_range:
+                raise BridgeError(
+                    f"edit {index} for {rel} mixes old_text and line range",
+                    "INVALID_ARGUMENT",
+                )
+            if "new_text" not in edit or not isinstance(edit["new_text"], str):
+                raise BridgeError(
+                    f"edit {index} for {rel} needs a string new_text",
+                    "INVALID_ARGUMENT",
+                )
+            new_text_value = edit["new_text"]
+            if has_old:
+                old_value = edit.get("old_text")
+                if not isinstance(old_value, str) or old_value == "":
+                    raise BridgeError(
+                        f"edit {index} for {rel} needs a non-empty old_text",
+                        "INVALID_ARGUMENT",
+                    )
+                replace_all = bool(edit.get("replace_all", False))
+                positions: list[int] = []
+                start = 0
+                while True:
+                    found = old_text.find(old_value, start)
+                    if found < 0:
+                        break
+                    positions.append(found)
+                    start = found + max(1, len(old_value))
+                if not positions:
+                    raise BridgeError(
+                        f"edit {index} for {rel}: old_text was not found",
+                        "STALE_PATCH",
+                    )
+                if len(positions) > 1 and not replace_all:
+                    raise BridgeError(
+                        f"edit {index} for {rel}: old_text matches {len(positions)} places; make the anchor unique or set replace_all",
+                        "AMBIGUOUS_EDIT",
+                    )
+                for offset in positions:
+                    resolved.append(
+                        {
+                            "kind": "text",
+                            "start": offset,
+                            "end": offset + len(old_value),
+                            "new_text": new_text_value,
+                        }
+                    )
+            else:
+                start_line = edit.get("start_line")
+                end_line = edit.get("end_line", start_line)
+                if (
+                    not isinstance(start_line, int)
+                    or isinstance(start_line, bool)
+                    or not isinstance(end_line, int)
+                    or isinstance(end_line, bool)
+                    or start_line < 1
+                    or end_line < start_line - 1
+                ):
+                    raise BridgeError(
+                        f"edit {index} for {rel} has an invalid line range",
+                        "INVALID_ARGUMENT",
+                    )
+                # end_line == start_line - 1 inserts before start_line.
+                if end_line > line_count or start_line > line_count + 1:
+                    raise BridgeError(
+                        f"edit {index} for {rel}: line range {start_line}-{end_line} is outside the current file ({line_count} lines)",
+                        "STALE_PATCH",
+                    )
+                start_index = line_starts[start_line - 1]
+                end_index = line_starts[end_line] if end_line >= start_line else start_index
+                resolved.append(
+                    {
+                        "kind": "text",
+                        "start": start_index,
+                        "end": end_index,
+                        "new_text": new_text_value,
+                    }
+                )
+        resolved.sort(key=lambda item: (item["start"], item["end"]))
+        for previous, current in zip(resolved, resolved[1:]):
+            same_start_insert = (
+                current["start"] == previous["start"]
+                and (previous["start"] == previous["end"] or current["start"] == current["end"])
+            )
+            if current["start"] < previous["end"] or same_start_insert:
+                raise BridgeError(
+                    f"overlapping edits for {rel}",
+                    "OVERLAPPING_EDITS",
+                )
+        pieces: list[str] = []
+        cursor = 0
+        for item in resolved:
+            pieces.append(old_text[cursor : item["start"]])
+            pieces.append(item["new_text"])
+            cursor = item["end"]
+        pieces.append(old_text[cursor:])
+        return "".join(pieces)
+
+    def _apply_unified_diff(self, old_text: str, diff_text: str, rel: str) -> str:
+        """Apply a strict unified diff to one file, preserving untouched bytes."""
+        if not isinstance(diff_text, str) or not diff_text.strip():
+            raise BridgeError(f"diff for {rel} must be a non-empty string", "INVALID_ARGUMENT")
+        raw_lines = diff_text.splitlines()
+        base_lines = old_text.splitlines()
+        eol = "\r\n" if "\r\n" in old_text else "\n"
+        trailing_newline = old_text.endswith(("\n", "\r"))
+        hunks: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+        for line in raw_lines:
+            if line.startswith("--- ") or line.startswith("+++ "):
+                continue
+            if line.startswith("@@ "):
+                match = hunk_re.match(line)
+                if not match:
+                    raise BridgeError(f"malformed hunk header for {rel}", "MALFORMED_PATCH")
+                current = {
+                    "old_start": int(match.group(1)),
+                    "old_count": int(match.group(2) or "1"),
+                    "new_start": int(match.group(3)),
+                    "new_count": int(match.group(4) or "1"),
+                    "lines": [],
+                }
+                hunks.append(current)
+                continue
+            if current is None:
+                if line.strip() == "" or line.startswith(("diff ", "index ", "new file", "deleted file")):
+                    continue
+                raise BridgeError(f"diff for {rel} has content before the first hunk", "MALFORMED_PATCH")
+            if line.startswith("\\ No newline at end of file"):
+                continue
+            if line == "":
+                raise BridgeError(f"malformed blank line in diff for {rel}", "MALFORMED_PATCH")
+            tag, body = line[0], line[1:]
+            if tag not in {" ", "+", "-"}:
+                raise BridgeError(f"malformed diff line for {rel}", "MALFORMED_PATCH")
+            current["lines"].append((tag, body))
+        if not hunks:
+            raise BridgeError(f"diff for {rel} has no hunks", "MALFORMED_PATCH")
+        output: list[str] = []
+        base_index = 0
+        last_old_end = -1
+        for hunk in hunks:
+            old_lines = [body for tag, body in hunk["lines"] if tag in {" ", "-"}]
+            new_lines = [body for tag, body in hunk["lines"] if tag in {" ", "+"}]
+            if len(old_lines) != hunk["old_count"] or len(new_lines) != hunk["new_count"]:
+                raise BridgeError(
+                    f"hunk line counts do not match for {rel}",
+                    "MALFORMED_PATCH",
+                )
+            target_index = hunk["old_start"] - 1 if hunk["old_count"] else hunk["old_start"]
+            if target_index < base_index or target_index < 0 or target_index > len(base_lines):
+                raise BridgeError(
+                    f"overlapping or out-of-range hunk for {rel}",
+                    "MALFORMED_PATCH",
+                )
+            if target_index + len(old_lines) > len(base_lines):
+                raise BridgeError(
+                    f"hunk is outside the current file for {rel}",
+                    "STALE_PATCH",
+                )
+            for offset, expected in enumerate(old_lines):
+                if base_lines[target_index + offset] != expected:
+                    raise BridgeError(
+                        f"stale diff for {rel} at line {target_index + offset + 1}",
+                        "STALE_PATCH",
+                    )
+            output.extend(base_lines[base_index:target_index])
+            output.extend(new_lines)
+            base_index = target_index + len(old_lines)
+            last_old_end = base_index
+        if last_old_end < 0:
+            raise BridgeError(f"diff for {rel} did not apply", "MALFORMED_PATCH")
+        output.extend(base_lines[base_index:])
+        result = eol.join(output)
+        if trailing_newline or not old_text:
+            result += eol
+        return result
+
     def patch_preview(self, changes: list[dict[str, Any]]) -> dict[str, Any]:
         self.ws._require_live("ide_patch_preview", write=False)
         if not isinstance(changes, list) or not changes:
@@ -1577,12 +1777,39 @@ class EditingService:
             new_content = raw.get("new_content")
             if new_content is None and not delete and "content" in raw:
                 new_content = raw.get("content")
-            expected = raw.get("expected_sha256")
+            edits = raw.get("edits")
+            diff_input = raw.get("diff") if "diff" in raw else raw.get("unified_diff")
+            rename_to = raw.get("rename_to")
+            expected = raw.get("expected_sha256", raw.get("base_sha256"))
             if expected is not None and not isinstance(expected, str):
                 raise BridgeError("expected_sha256 must be a string", "INVALID_ARGUMENT")
+            if expected is not None and expected != "" and not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+                raise BridgeError("expected_sha256 must be 64 hex characters", "INVALID_ARGUMENT")
+            if expected is not None:
+                expected = expected.lower()
+            if rename_to is not None and (
+                not isinstance(rename_to, str) or not rename_to.strip()
+            ):
+                raise BridgeError("rename_to must be a non-empty path string", "INVALID_ARGUMENT")
+            mutation_inputs = sum(
+                1
+                for present in (
+                    delete,
+                    rename_to is not None,
+                    edits is not None,
+                    diff_input is not None,
+                    new_content is not None,
+                )
+                if present
+            )
+            if mutation_inputs > 1:
+                raise BridgeError(
+                    f"change for {rel} mixes incompatible inputs (choose one of new_content, edits, diff, delete, rename_to)",
+                    "INVALID_ARGUMENT",
+                )
+            rename_rel: str | None = None
+            rename_target: Path | None = None
             if delete:
-                if new_content is not None:
-                    raise BridgeError("delete change must not include new_content", "INVALID_ARGUMENT")
                 if not target.is_file():
                     raise BridgeError(f"file not found for delete: {rel}", "STALE_PATCH")
                 action = "delete"
@@ -1590,13 +1817,40 @@ class EditingService:
                 if not target.is_file():
                     raise BridgeError(f"not a regular file: {rel}", "NOT_A_FILE")
                 action = "update"
-                if not isinstance(new_content, str):
+                if rename_to is not None:
+                    rename_target = self.ws.resolve(rename_to)
+                    if rename_target == self.ws.root or rename_target in seen_paths:
+                        raise BridgeError(
+                            f"rename destination is not allowed: {rename_to}",
+                            "INVALID_ARGUMENT",
+                        )
+                    if rename_target.exists() or rename_target.is_symlink():
+                        raise BridgeError(
+                            f"rename destination already exists: {rename_to}",
+                            "PATH_DENIED",
+                        )
+                    if not expected:
+                        raise BridgeError(
+                            f"rename for {rel} requires expected_sha256",
+                            "EXPECTED_SHA256_REQUIRED",
+                        )
+                    action = "rename"
+                    rename_rel = self._rel(rename_target)
+                    seen_paths.add(rename_target)
+                elif not isinstance(new_content, str) and edits is None and diff_input is None:
                     raise BridgeError(
-                        f"update for {rel} requires new_content string",
+                        f"update for {rel} requires new_content, edits, diff or rename_to",
                         "INVALID_ARGUMENT",
                     )
             else:
                 action = "create"
+                if rename_to is not None:
+                    raise BridgeError(f"cannot rename missing file: {rel}", "STALE_PATCH")
+                if edits is not None or diff_input is not None:
+                    raise BridgeError(
+                        f"create for {rel} requires new_content, not edits/diff",
+                        "INVALID_ARGUMENT",
+                    )
                 if not isinstance(new_content, str):
                     raise BridgeError(
                         f"create for {rel} requires new_content string",
@@ -1605,16 +1859,16 @@ class EditingService:
             base_bytes: bytes | None = None
             base_mode: int | None = None
             base_sha: str | None = None
-            if action in {"update", "delete"}:
+            if action in {"update", "delete", "rename"}:
                 try:
                     base_bytes = target.read_bytes()
                     base_mode = target.stat().st_mode & 0o777
                 except OSError as exc:
                     raise BridgeError(f"cannot read {rel}: {type(exc).__name__}", "NOT_A_FILE") from exc
-                if len(base_bytes) > MAX_WRITE_BYTES * 2:
+                if len(base_bytes) > 8 * 1024 * 1024:
                     raise BridgeError(f"existing file too large to patch safely: {rel}", "TOO_LARGE")
                 base_sha = _sha256_bytes(base_bytes)
-                if expected is not None and expected != base_sha:
+                if expected is not None and expected != "" and expected != base_sha:
                     self._audit(
                         "ide_patch_preview",
                         "DENY",
@@ -1623,6 +1877,11 @@ class EditingService:
                     raise BridgeError(
                         f"stale patch for {rel}: expected sha256 does not match current file",
                         "STALE_PATCH",
+                    )
+                if (edits is not None or diff_input is not None) and not expected:
+                    raise BridgeError(
+                        f"targeted edit for {rel} requires expected_sha256",
+                        "EXPECTED_SHA256_REQUIRED",
                     )
             elif expected is not None and expected != "":
                 self._audit(
@@ -1637,19 +1896,53 @@ class EditingService:
             new_bytes: bytes | None = None
             new_sha: str | None = None
             diff_text = ""
-            if action in {"create", "update"}:
-                assert isinstance(new_content, str)
-                new_bytes = new_content.encode("utf-8")
-                if len(new_bytes) > MAX_WRITE_BYTES:
-                    raise BridgeError(
-                        f"content for {rel} exceeds {MAX_WRITE_BYTES} bytes",
-                        "TOO_LARGE",
-                    )
+            if action in {"create", "update", "rename"}:
+                if action == "rename":
+                    assert base_bytes is not None
+                    new_bytes = base_bytes
+                    old_text = base_bytes.decode("utf-8", "replace")
+                else:
+                    old_display = (base_bytes or b"").decode("utf-8", "replace")
+                    if edits is not None:
+                        if action != "update":
+                            raise BridgeError(
+                                f"edits are only valid for an update: {rel}",
+                                "INVALID_ARGUMENT",
+                            )
+                        try:
+                            old_text = (base_bytes or b"").decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise BridgeError(
+                                f"cannot apply targeted edits to non-UTF-8 file: {rel}",
+                                "INVALID_ARGUMENT",
+                            ) from exc
+                        computed = self._apply_targeted_edits(old_text, edits, rel)
+                    elif diff_input is not None:
+                        if action != "update":
+                            raise BridgeError(
+                                f"diff input is only valid for an update: {rel}",
+                                "INVALID_ARGUMENT",
+                            )
+                        try:
+                            old_text = (base_bytes or b"").decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise BridgeError(
+                                f"cannot apply a text diff to non-UTF-8 file: {rel}",
+                                "INVALID_ARGUMENT",
+                            ) from exc
+                        computed = self._apply_unified_diff(old_text, diff_input, rel)
+                    else:
+                        assert isinstance(new_content, str)
+                        computed = new_content
+                        old_text = old_display
+                    new_bytes = computed.encode("utf-8")
+                    if len(new_bytes) > max(MAX_WRITE_BYTES, len(base_bytes or b"")):
+                        raise BridgeError(
+                            f"content for {rel} exceeds the safe patch size",
+                            "TOO_LARGE",
+                        )
+                    diff_text = self._preview_diff(rel, old_display, computed)
                 new_sha = _sha256_bytes(new_bytes)
-                old_text = (
-                    base_bytes.decode("utf-8", "replace") if base_bytes is not None else ""
-                )
-                diff_text = self._preview_diff(rel, old_text, new_content)
             else:
                 old_text = (base_bytes or b"").decode("utf-8", "replace")
                 diff_text = self._preview_diff(rel, old_text, "")
@@ -1676,12 +1969,14 @@ class EditingService:
                     "new_bytes": new_bytes,
                     "new_sha256": new_sha,
                     "expected_sha256": expected,
+                    "rename_to": rename_rel,
                 }
             )
             preview_files.append(
                 {
                     "path": rel,
                     "action": action,
+                    "rename_to": rename_rel,
                     "base_sha256": base_sha,
                     "new_sha256": new_sha,
                     "bytes": len(new_bytes) if new_bytes is not None else 0,
@@ -1764,7 +2059,11 @@ class EditingService:
             target: Path = item["target"]
             base_bytes: bytes | None = item.get("base_bytes")
             mode: int | None = item.get("base_mode")
+            rename_target = item.get("rename_target")
             try:
+                if item.get("action") == "rename" and isinstance(rename_target, Path):
+                    if rename_target.exists() or rename_target.is_symlink():
+                        rename_target.unlink()
                 if base_bytes is None:
                     if target.exists() or target.is_symlink():
                         target.unlink()
@@ -1794,8 +2093,20 @@ class EditingService:
         resolved_entries: list[dict[str, Any]] = []
         for entry in entries:
             target = self.ws.resolve(entry["path"])
-            self.ws._require_write_scope("ide_patch_apply", target, approve)
-            resolved_entries.append({**entry, "target": target})
+            self.ws._require_write_scope(
+                "ide_patch_apply", target, approve, patch_id=patch_id
+            )
+            renamed: dict[str, Any] = {**entry, "target": target}
+            if entry.get("action") == "rename":
+                rename_to = entry.get("rename_to")
+                if not isinstance(rename_to, str) or not rename_to:
+                    raise BridgeError("rename entry has no destination", "INVALID_ARGUMENT")
+                rename_target = self.ws.resolve(rename_to)
+                self.ws._require_write_scope(
+                    "ide_patch_apply", rename_target, approve, patch_id=patch_id
+                )
+                renamed["rename_target"] = rename_target
+            resolved_entries.append(renamed)
         # Re-validate every file snapshot before writing anything.
         fresh: list[dict[str, Any]] = []
         for entry in resolved_entries:
@@ -1842,6 +2153,20 @@ class EditingService:
                         f"stale patch for {entry['path']}: file changed after preview",
                         "STALE_PATCH",
                     )
+                if action == "rename":
+                    rename_target = entry.get("rename_target")
+                    if not isinstance(rename_target, Path):
+                        raise BridgeError("rename entry has no destination", "INVALID_ARGUMENT")
+                    if rename_target.exists() or rename_target.is_symlink():
+                        self._audit(
+                            "ide_patch_apply",
+                            "DENY",
+                            {"code": "STALE_PATCH", "patch_id": patch_id, "path": entry["path"]},
+                        )
+                        raise BridgeError(
+                            f"stale patch for {entry['path']}: rename destination was created after preview",
+                            "STALE_PATCH",
+                        )
                 fresh.append({**entry, "base_bytes": current, "base_mode": mode})
 
         undo_files: list[dict[str, Any]] = []
@@ -1858,6 +2183,7 @@ class EditingService:
                         else None
                     ),
                     "mode": entry["base_mode"],
+                    "rename_to": entry.get("rename_to"),
                 }
             )
         undo_record = {
@@ -1878,6 +2204,21 @@ class EditingService:
                 action = entry["action"]
                 if action == "delete":
                     target.unlink()
+                    applied.append(entry)
+                elif action == "rename":
+                    rename_target = entry.get("rename_target")
+                    assert isinstance(rename_target, Path)
+                    new_bytes = entry["new_bytes"]
+                    assert new_bytes is not None
+                    _atomic_write_bytes(rename_target, new_bytes, mode=entry["base_mode"])
+                    try:
+                        target.unlink()
+                    except Exception:
+                        try:
+                            rename_target.unlink()
+                        except OSError:
+                            pass
+                        raise
                     applied.append(entry)
                 else:
                     new_bytes = entry["new_bytes"]
@@ -1916,6 +2257,7 @@ class EditingService:
                 {
                     "path": entry["path"],
                     "action": entry["action"],
+                    "rename_to": entry.get("rename_to"),
                     "sha256": entry["new_sha256"],
                     "bytes": len(entry["new_bytes"]) if entry["new_bytes"] is not None else 0,
                 }
@@ -1948,7 +2290,9 @@ class EditingService:
             if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                 raise BridgeError("undo record is invalid", "PATCH_NOT_FOUND")
             target = self.ws.resolve(item["path"])
-            self.ws._require_write_scope("ide_patch_undo", target, approve)
+            self.ws._require_write_scope(
+                "ide_patch_undo", target, approve, patch_id=patch_id
+            )
             try:
                 original = (
                     base64.b64decode(item["original_b64"])
@@ -1957,16 +2301,25 @@ class EditingService:
                 )
             except Exception as exc:  # noqa: BLE001
                 raise BridgeError("undo record has invalid original content", "PATCH_NOT_FOUND") from exc
-            resolved.append(
-                {
-                    "path": item["path"],
-                    "action": item.get("action"),
-                    "applied_sha256": item.get("applied_sha256"),
-                    "original": original,
-                    "mode": item.get("mode"),
-                    "target": target,
-                }
-            )
+            undo_entry: dict[str, Any] = {
+                "path": item["path"],
+                "action": item.get("action"),
+                "applied_sha256": item.get("applied_sha256"),
+                "original": original,
+                "mode": item.get("mode"),
+                "target": target,
+            }
+            if item.get("action") == "rename":
+                rename_to = item.get("rename_to")
+                if not isinstance(rename_to, str) or not rename_to:
+                    raise BridgeError("undo record has no rename destination", "PATCH_NOT_FOUND")
+                rename_target = self.ws.resolve(rename_to)
+                self.ws._require_write_scope(
+                    "ide_patch_undo", rename_target, approve, patch_id=patch_id
+                )
+                undo_entry["rename_target"] = rename_target
+                undo_entry["rename_to"] = rename_to
+            resolved.append(undo_entry)
         # Stale-undo check across all paths before touching any file.
         for item in resolved:
             target = item["target"]
@@ -1992,6 +2345,20 @@ class EditingService:
                         f"cannot undo {item['path']}: path was recreated after apply",
                         "STALE_UNDO",
                     )
+            elif action == "rename":
+                rename_target = item.get("rename_target")
+                if (
+                    not isinstance(rename_target, Path)
+                    or target.exists()
+                    or target.is_symlink()
+                    or not rename_target.is_file()
+                    or _sha256_bytes(rename_target.read_bytes()) != item["applied_sha256"]
+                ):
+                    self._audit("ide_patch_undo", "DENY", {"code": "STALE_UNDO", "patch_id": patch_id, "path": item["path"]})
+                    raise BridgeError(
+                        f"cannot undo rename {item['path']}: files changed after apply",
+                        "STALE_UNDO",
+                    )
         restored: list[str] = []
         removed: list[str] = []
         rollback_stack: list[dict[str, Any]] = []
@@ -2004,6 +2371,18 @@ class EditingService:
                     target.unlink()
                     rollback_stack.append({"target": target, "base_bytes": current, "base_mode": item["mode"]})
                     removed.append(item["path"])
+                elif action == "rename":
+                    rename_target = item.get("rename_target")
+                    assert isinstance(rename_target, Path)
+                    current = rename_target.read_bytes() if rename_target.is_file() else None
+                    original = item["original"]
+                    assert original is not None
+                    _atomic_write_bytes(target, original, mode=item["mode"])
+                    rollback_stack.append({"target": target, "base_bytes": None, "base_mode": item["mode"]})
+                    rename_target.unlink()
+                    rollback_stack.append({"target": rename_target, "base_bytes": current, "base_mode": item["mode"]})
+                    restored.append(item["path"])
+                    removed.append(str(item.get("rename_to")))
                 else:
                     current = target.read_bytes() if target.is_file() else None
                     original = item["original"]

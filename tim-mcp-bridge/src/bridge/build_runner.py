@@ -135,6 +135,14 @@ def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _sha256_path(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _parse_positive_number(raw: Any, default: float) -> float:
     try:
         value = float(raw) if raw is not None and str(raw).strip() else default
@@ -550,7 +558,11 @@ class BuildRunner:
             )
 
     def _require_project_scope(
-        self, tool: str, project_dir: Path, approve: bool
+        self,
+        tool: str,
+        project_dir: Path,
+        approve: bool,
+        **context: Any,
     ) -> None:
         rel = project_dir.relative_to(self.ws.root).parts
         if not rel:
@@ -563,7 +575,13 @@ class BuildRunner:
                 "writes/execution are limited to: " + ", ".join(self.ws.write_allow),
                 "WRITE_SCOPE",
             )
-        self.ws._require_approval(tool, approve, self.ws.relative(project_dir))
+        self.ws._require_approval(
+            tool,
+            approve,
+            self.ws.relative(project_dir),
+            project=rel[0] if rel else ".",
+            **context,
+        )
 
     def _resolve_project_dir(self, project: str | None) -> tuple[Path, str | None]:
         target = self.ws.resolve(project)
@@ -618,6 +636,32 @@ class BuildRunner:
         return {}
 
     # -- adapter task discovery / plan --------------------------------------
+    _MANIFEST_NAMES = frozenset(
+        {
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lockb",
+            "Cargo.toml",
+            "Cargo.lock",
+            "pyproject.toml",
+            "requirements.txt",
+            "setup.py",
+            "setup.cfg",
+            "go.mod",
+            "go.sum",
+            "CMakeLists.txt",
+            "Makefile",
+            "build.gradle",
+            "build.gradle.kts",
+            "pom.xml",
+            "pubspec.yaml",
+            "pubspec.lock",
+            "tsconfig.json",
+        }
+    )
+
     def _task_entry(
         self, task: BuildTask, validation_errors: Sequence[str]
     ) -> dict[str, Any]:
@@ -656,6 +700,9 @@ class BuildRunner:
                 ),
                 "timeout_seconds": int(task.timeout_seconds or 120),
                 "artifacts": list(task.artifacts),
+                "variant": str(getattr(task, "variant", "default") or "default"),
+                "variant_id": str(getattr(task, "variant", "default") or "default"),
+                "target": getattr(task, "target", None),
                 "available": available,
                 "unavailable_reason": reason,
                 "validation_errors": errors,
@@ -663,8 +710,142 @@ class BuildRunner:
         )
         return data
 
+    def _manifest_fingerprints(self, project_dir: Path, task: BuildTask | None = None) -> dict[str, str]:
+        fingerprints: dict[str, str] = {}
+        candidates: list[Path] = []
+        try:
+            for child in sorted(project_dir.iterdir(), key=lambda path: path.name):
+                if not child.is_file():
+                    continue
+                name = child.name
+                if (
+                    name in self._MANIFEST_NAMES
+                    or name.endswith((".csproj", ".fsproj", ".vbproj", ".sln", ".gemspec"))
+                ):
+                    candidates.append(child)
+        except OSError:
+            pass
+        if task is not None and task.source:
+            source_name = str(task.source).split("#", 1)[0]
+            if source_name and "/" not in source_name and "\\" not in source_name:
+                candidate = project_dir / source_name
+                if candidate.is_file() and candidate not in candidates:
+                    candidates.append(candidate)
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+                if not resolved.is_relative_to(self.ws.root):
+                    continue
+                fingerprints[self.ws.relative(resolved)] = _sha256_path(resolved)
+            except OSError:
+                continue
+        return dict(sorted(fingerprints.items()))
+
+    def _environment_requirements(self, task: BuildTask, project_dir: Path) -> list[dict[str, Any]]:
+        by_id = getattr(self.adapters, "_by_id", None)
+        adapter = by_id.get(task.adapter) if isinstance(by_id, dict) else None
+        if adapter is not None:
+            try:
+                return [item.to_dict() for item in adapter.probe(project_dir)]
+            except Exception:  # noqa: BLE001 - requirements are reported best-effort
+                pass
+        executable = str(task.argv[0]) if task.argv else ""
+        installed = bool(executable) and (
+            os.path.isabs(executable) and os.access(executable, os.X_OK)
+            or ("/" not in executable and shutil.which(executable) is not None)
+        )
+        return [
+            {
+                "name": executable,
+                "required": True,
+                "installed": installed,
+                "path": shutil.which(executable) if "/" not in executable else executable,
+                "version": None,
+                "detail": None if installed else f"{executable} not found",
+            }
+        ]
+
+    def _plan_fingerprint(
+        self,
+        *,
+        project_dir: Path,
+        operation: str,
+        task: BuildTask,
+        manifest_fingerprints: dict[str, str],
+    ) -> str:
+        payload = {
+            "project": self.ws.relative(project_dir),
+            "operation": operation,
+            "task_id": task.task_id,
+            "adapter": task.adapter,
+            "variant": str(getattr(task, "variant", "default") or "default"),
+            "target": getattr(task, "target", None),
+            "argv": list(task.argv),
+            "setup_argv": list(task.setup_argv),
+            "cwd": task.cwd,
+            "env": dict(sorted((task.env or {}).items())),
+            "source": task.source,
+            "trusted": bool(task.trusted),
+            "downloads": bool(task.downloads),
+            "artifacts": list(task.artifacts),
+            "timeout_seconds": int(task.timeout_seconds or 120),
+            "manifests": manifest_fingerprints,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @property
+    def _plans_dir(self) -> Path:
+        return self.ws.data / "build_plans"
+
+    def _plan_path(self, plan_id: str) -> Path:
+        if not re.fullmatch(r"plan-[A-Za-z0-9-]{6,80}", str(plan_id or "")):
+            raise BridgeError("invalid plan_id", "INVALID_ARGUMENT")
+        return self._plans_dir / f"{plan_id}.json"
+
+    def _save_plan(self, plan: dict[str, Any]) -> None:
+        path = self._plan_path(str(plan["plan_id"]))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(plan, indent=2, sort_keys=True) + "\n"
+            temp = path.with_name(f".{path.name}.{os.urandom(3).hex()}.tmp")
+            temp.write_text(data, encoding="utf-8")
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            os.replace(temp, path)
+        except OSError:
+            pass
+
+    def _load_plan(self, plan_id: str) -> dict[str, Any]:
+        path = self._plan_path(plan_id)
+        if not path.is_file():
+            raise BridgeError(f"unknown build plan: {plan_id}", "PLAN_NOT_FOUND")
+        try:
+            plan = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BridgeError(f"cannot read build plan {plan_id}: {type(exc).__name__}", "PLAN_NOT_FOUND") from exc
+        if not isinstance(plan, dict) or plan.get("plan_id") != plan_id:
+            raise BridgeError(f"invalid build plan: {plan_id}", "PLAN_NOT_FOUND")
+        return plan
+
+    def _mark_plan(self, plan_id: str, status: str) -> None:
+        try:
+            plan = self._load_plan(plan_id)
+        except BridgeError:
+            return
+        plan["status"] = status
+        plan["status_at"] = utc_now()
+        self._save_plan(plan)
+
     def _discover_and_select(
-        self, project: str | None, operation: str
+        self,
+        project: str | None,
+        operation: str,
+        *,
+        variant: str | None = None,
+        task_id: str | None = None,
     ) -> tuple[dict[str, Any], BuildTask | None, list[str]]:
         project_dir, project_arg = self._resolve_project_dir(project)
         warnings: list[str] = []
@@ -701,8 +882,7 @@ class BuildRunner:
             filtered.append(task)
 
         entries: list[dict[str, Any]] = []
-        selected: BuildTask | None = None
-        selected_entry: dict[str, Any] | None = None
+        entry_tasks: dict[str, BuildTask] = {}
         for task in filtered:
             try:
                 errors = list(self.adapters.validate_task(task))
@@ -710,33 +890,160 @@ class BuildRunner:
                 errors = [f"validation failed: {type(exc).__name__}: {str(exc)[:200]}"]
             entry = self._task_entry(task, errors)
             entries.append(entry)
-            if selected is None and entry["available"]:
-                selected = task
-                selected_entry = entry
+            entry_tasks[entry["task_id"]] = task
+
+        available_entries = [entry for entry in entries if entry.get("available")]
+        requested_variant = variant.strip() if isinstance(variant, str) and variant.strip() else None
+        requested_task_id = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+        matched_entries: list[dict[str, Any]] | None = None
+        if requested_task_id is not None:
+            matched_entries = [entry for entry in entries if entry["task_id"] == requested_task_id]
+            if not matched_entries:
+                raise BridgeError(
+                    f"unknown build task {requested_task_id!r}; available: "
+                    + (", ".join(entry["task_id"] for entry in entries) or "none"),
+                    "TASK_NOT_FOUND",
+                )
+        if requested_variant is not None:
+            wanted = requested_variant.lower()
+
+            def variant_matches(entry: dict[str, Any]) -> bool:
+                value = str(entry.get("variant") or "default").lower()
+                return (
+                    value == wanted
+                    or value.endswith(":" + wanted)
+                    or value.endswith("-" + wanted)
+                )
+
+            candidates = matched_entries if matched_entries is not None else entries
+            variant_matches_entries = [entry for entry in candidates if variant_matches(entry)]
+            exact = [entry for entry in variant_matches_entries if str(entry.get("variant") or "default").lower() == wanted]
+            if exact:
+                variant_matches_entries = exact
+            if not variant_matches_entries:
+                available_variants = sorted(
+                    {str(entry.get("variant") or "default") for entry in candidates}
+                )
+                raise BridgeError(
+                    f"unknown build variant {requested_variant!r} for {operation} in {self.ws.relative(project_dir)}; available variants: "
+                    + (", ".join(available_variants) or "none"),
+                    "VARIANT_NOT_FOUND",
+                )
+            if len(variant_matches_entries) > 1:
+                available_tasks = [entry["task_id"] for entry in variant_matches_entries]
+                raise BridgeError(
+                    f"build variant {requested_variant!r} is ambiguous; choose a task_id: "
+                    + ", ".join(available_tasks),
+                    "AMBIGUOUS_VARIANT",
+                )
+            matched_entries = variant_matches_entries
+
+        if matched_entries is not None:
+            if len(matched_entries) > 1:
+                # A task_id can still be unique; if not, reject ambiguity.
+                available_ids = [entry["task_id"] for entry in matched_entries if entry.get("available")]
+                if len(available_ids) > 1:
+                    raise BridgeError(
+                        "multiple build tasks matched; pass task_id or variant",
+                        "AMBIGUOUS_VARIANT",
+                    )
+                matched_entries = [
+                    next((entry for entry in matched_entries if entry.get("available")), matched_entries[0])
+                ]
+            selected_entry = matched_entries[0]
+            selected = entry_tasks[selected_entry["task_id"]] if selected_entry.get("available") else None
+            selected_entry_for_plan = selected_entry
+        else:
+            selected = None
+            selected_entry_for_plan = None
+            for entry in available_entries:
+                entry_variant = str(entry.get("variant") or "default").lower()
+                if selected is None and entry_variant in {"default", "debug"}:
+                    selected = entry_tasks[entry["task_id"]]
+                    selected_entry_for_plan = entry
+            if selected is None and available_entries:
+                selected_entry_for_plan = available_entries[0]
+                selected = entry_tasks[selected_entry_for_plan["task_id"]]
 
         sandbox_info = self._sandbox_status()
+        if selected is not None:
+            manifests = self._manifest_fingerprints(project_dir, selected)
+            environment = self._environment_requirements(selected, project_dir)
+            fingerprint = self._plan_fingerprint(
+                project_dir=project_dir,
+                operation=operation,
+                task=selected,
+                manifest_fingerprints=manifests,
+            )
+            plan_id = f"plan-{int(time.time())}-{os.urandom(4).hex()}"
+        else:
+            manifests = self._manifest_fingerprints(project_dir)
+            environment = []
+            fingerprint = None
+            plan_id = f"plan-{int(time.time())}-{os.urandom(4).hex()}"
+        if selected_entry_for_plan is None and matched_entries:
+            selected_entry_for_plan = matched_entries[0]
+        if selected is None:
+            if matched_entries:
+                unavailable_reason = matched_entries[0].get("unavailable_reason")
+                reason = unavailable_reason or "matched task is unavailable"
+            else:
+                reason = (
+                    "no discovered task for operation"
+                    if not entries
+                    else "no available validated task for operation"
+                )
+        else:
+            reason = None
         plan: dict[str, Any] = {
+            "plan_id": plan_id,
+            "plan_fingerprint": fingerprint,
+            "immutable": True,
             "project": self.ws.relative(project_dir),
             "operation": operation,
             "available": selected is not None,
-            "reason": None
+            "reason": reason,
+            "requested_variant": requested_variant,
+            "requested_task_id": requested_task_id,
+            "variant": str(getattr(selected, "variant", "default") or "default")
             if selected is not None
-            else (
-                "no discovered task for operation"
-                if not entries
-                else "no available validated task for operation"
+            else requested_variant,
+            "variant_id": str(getattr(selected, "variant", "default") or "default")
+            if selected is not None
+            else requested_variant,
+            "target": getattr(selected, "target", None) if selected is not None else None,
+            "available_variants": sorted(
+                {str(entry.get("variant") or "default") for entry in entries}
             ),
             "adapter_statuses": self._adapter_statuses(),
             "tasks": entries,
-            "selected_task": selected_entry["task_id"] if selected_entry else None,
-            "command": selected_entry["command"] if selected_entry else None,
-            "setup_command": selected_entry["setup_command"] if selected_entry else None,
-            "cwd": selected_entry["cwd"] if selected_entry else self.ws.relative(project_dir),
-            "requires_approval": bool(selected_entry and selected_entry["requires_approval"]),
+            "selected_task": selected_entry_for_plan["task_id"] if selected_entry_for_plan else None,
+            "selected_variant": (
+                str(selected_entry_for_plan.get("variant") or "default")
+                if selected_entry_for_plan
+                else None
+            ),
+            "command": selected_entry_for_plan["command"] if selected_entry_for_plan else None,
+            "setup_command": selected_entry_for_plan["setup_command"] if selected_entry_for_plan else None,
+            "argv": list(selected.argv) if selected is not None else None,
+            "setup_argv": list(selected.setup_argv) if selected is not None else None,
+            "cwd": selected_entry_for_plan["cwd"] if selected_entry_for_plan else self.ws.relative(project_dir),
+            "source": selected.source if selected is not None else None,
+            "manifest_fingerprints": manifests,
+            "environment_requirements": environment,
+            "expected_artifacts": list(selected.artifacts) if selected is not None else [],
+            "task_env": dict(sorted((selected.env or {}).items())) if selected is not None else {},
+            "requires_approval": bool(
+                selected_entry_for_plan and selected_entry_for_plan["requires_approval"]
+            ),
             "approval_required": True,
+            "status": "planned",
+            "created_at": utc_now(),
             "sandbox": sandbox_info,
             "warnings": warnings,
         }
+        if selected is not None:
+            self._save_plan(plan)
         return plan, selected, warnings
 
     def plan(
@@ -744,8 +1051,9 @@ class BuildRunner:
         project: str | None,
         operation: str,
         variant: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Validate and show a typed build plan without executing project code."""
+        """Validate and show an immutable typed build plan without executing."""
         self.ws._require_live("build_plan", write=False)
         op = _operation_value(operation)
         if op not in VALID_OPERATIONS:
@@ -754,9 +1062,9 @@ class BuildRunner:
                 + ", ".join(VALID_OPERATIONS),
                 "INVALID_OPERATION",
             )
-        plan, _selected, _warnings = self._discover_and_select(project, op)
-        if variant:
-            plan["variant"] = variant
+        plan, _selected, _warnings = self._discover_and_select(
+            project, op, variant=variant, task_id=task_id
+        )
         return plan
 
     # -- process execution ---------------------------------------------------
@@ -1137,6 +1445,8 @@ class BuildRunner:
         max_runs: int | None = None,
         variant: str | None = None,
         run_id: str | None = None,
+        task_id: str | None = None,
+        plan_id: str | None = None,
     ) -> dict[str, Any]:
         """Execute one validated typed task and return structured results."""
         op = _operation_value(operation)
@@ -1149,7 +1459,38 @@ class BuildRunner:
         project_dir, _project_arg = self._resolve_project_dir(project)
         self.ws._require_live("build_run", write=True)
         self._require_operation_allowed(op, "build_run")
-        plan, task, _warnings = self._discover_and_select(project, op)
+        stored_plan: dict[str, Any] | None = None
+        if plan_id is not None:
+            stored_plan = self._load_plan(str(plan_id))
+            if stored_plan.get("project") != self.ws.relative(project_dir) or stored_plan.get("operation") != op:
+                raise BridgeError(
+                    "approved plan does not match this project or operation",
+                    "INVALID_ARGUMENT",
+                )
+            if stored_plan.get("status") in {"executing", "executed", "completed"}:
+                self.ws._audit("build_run", "DENY", {"code": "PLAN_ALREADY_USED", "plan_id": plan_id})
+                raise BridgeError(
+                    f"build plan {plan_id} was already executed; create a new plan",
+                    "PLAN_ALREADY_USED",
+                )
+            plan, task, _warnings = self._discover_and_select(
+                project,
+                op,
+                variant=stored_plan.get("requested_variant"),
+                task_id=stored_plan.get("selected_task"),
+            )
+            if plan.get("plan_fingerprint") != stored_plan.get("plan_fingerprint"):
+                self.ws._audit("build_run", "DENY", {"code": "PLAN_CHANGED", "plan_id": plan_id})
+                raise BridgeError(
+                    "the approved build plan changed before execution; create a new plan",
+                    "PLAN_CHANGED",
+                )
+            plan["plan_id"] = stored_plan["plan_id"]
+            plan["plan_fingerprint"] = stored_plan["plan_fingerprint"]
+        else:
+            plan, task, _warnings = self._discover_and_select(
+                project, op, variant=variant, task_id=task_id
+            )
         if task is None:
             reasons = [
                 str(entry.get("unavailable_reason") or "")
@@ -1180,7 +1521,39 @@ class BuildRunner:
             self.ws._audit("build_run", "DENY", {"code": "PATH_DENIED", "path": task.cwd})
             raise BridgeError("task working directory escapes the project", "PATH_DENIED")
 
-        self._require_project_scope("build_run", project_dir, approve)
+        self._require_project_scope(
+            "build_run",
+            project_dir,
+            approve,
+            operation=op,
+            plan_id=stored_plan.get("plan_id") if stored_plan else plan.get("plan_id"),
+            plan_fingerprint=(
+                stored_plan.get("plan_fingerprint") if stored_plan else plan.get("plan_fingerprint")
+            ),
+            task_id=task.task_id,
+            variant=str(getattr(task, "variant", "default") or "default"),
+        )
+
+        if stored_plan is not None:
+            # Revalidate the approved plan immediately before execution.
+            recheck, recheck_task, _recheck_warnings = self._discover_and_select(
+                project,
+                op,
+                variant=stored_plan.get("requested_variant"),
+                task_id=stored_plan.get("selected_task"),
+            )
+            if (
+                recheck.get("plan_fingerprint") != stored_plan.get("plan_fingerprint")
+                or recheck_task is None
+            ):
+                self.ws._audit("build_run", "DENY", {"code": "PLAN_CHANGED", "plan_id": plan_id})
+                raise BridgeError(
+                    "the approved build plan changed before execution; create a new plan",
+                    "PLAN_CHANGED",
+                )
+            plan["plan_id"] = stored_plan["plan_id"]
+            plan["plan_fingerprint"] = stored_plan["plan_fingerprint"]
+            task = recheck_task
 
         wid, run_limit, second_limit = self._workflow_budget(
             workflow_id, budget_seconds, max_runs
@@ -1222,6 +1595,9 @@ class BuildRunner:
                 "project": self.ws.relative(project_dir),
                 "operation": op,
             }
+
+        if stored_plan is not None:
+            self._mark_plan(str(stored_plan["plan_id"]), "executing")
 
         started = time.perf_counter()
         base_env = dict(self.ws._child_env())
@@ -1371,7 +1747,12 @@ class BuildRunner:
             "project": self.ws.relative(project_dir),
             "adapter": task.adapter,
             "task_id": task.task_id,
-            "variant": variant,
+            "variant": str(getattr(task, "variant", "default") or "default"),
+            "variant_id": str(getattr(task, "variant", "default") or "default"),
+            "requested_variant": variant,
+            "target": getattr(task, "target", None),
+            "plan_id": plan.get("plan_id"),
+            "plan_fingerprint": plan.get("plan_fingerprint"),
             "stage": final.get("stage", stage),
             "status": final["status"],
             "outcome": final["outcome"],
@@ -1393,24 +1774,38 @@ class BuildRunner:
             "diagnostics": [diag.to_dict() for diag in diagnostics],
             "artifacts": artifacts,
             "plan": {
+                "plan_id": plan.get("plan_id"),
+                "plan_fingerprint": plan.get("plan_fingerprint"),
                 "project": plan["project"],
                 "operation": plan["operation"],
                 "task_id": task.task_id,
+                "variant": str(getattr(task, "variant", "default") or "default"),
+                "variant_id": str(getattr(task, "variant", "default") or "default"),
+                "target": getattr(task, "target", None),
                 "command": " ".join(shlex.quote(a) for a in task.argv),
                 "setup_command": (
                     " ".join(shlex.quote(a) for a in task.setup_argv)
                     if task.setup_argv
                     else None
                 ),
+                "argv": list(task.argv),
+                "setup_argv": list(task.setup_argv),
                 "cwd": self.ws.relative(task_cwd),
+                "source": task.source,
                 "requires_approval": plan["requires_approval"],
                 "trusted": bool(task.trusted),
                 "downloads": bool(task.downloads),
+                "manifest_fingerprints": plan.get("manifest_fingerprints", {}),
+                "environment_requirements": plan.get("environment_requirements", []),
+                "expected_artifacts": plan.get("expected_artifacts", []),
+                "task_env": plan.get("task_env", {}),
             },
             "budget": budget,
             "sandbox": sandbox_info,
             "finished_at": utc_now(),
         }
+        if stored_plan is not None:
+            self._mark_plan(str(stored_plan["plan_id"]), "executed")
         self.ws._append(self.ws.runs_path, record)
         self.ws._audit(
             "build_run",
