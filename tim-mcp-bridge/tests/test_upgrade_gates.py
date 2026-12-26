@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -513,11 +514,11 @@ def test_security_refusals_for_escape_protected_execution_and_network(tmp_path: 
     service = build_server(ws)
     tool = service._tool_manager.get_tool("ide_dependency_plan")
     assert tool is not None
-    plan = tool.fn(project="app")
+    plan = asyncio.run(tool.fn(project="app"))
     assert plan.get("ok") is True
     # No scaffold/toolchain or artifact call may expose protected files.
     index_tool = service._tool_manager.get_tool("ide_index")
-    indexed = index_tool.fn()
+    indexed = asyncio.run(index_tool.fn())
     assert indexed.get("ok") is True
     assert ".env" not in json.dumps(indexed)
 
@@ -530,11 +531,13 @@ def test_server_wires_new_tools_and_compact_groups(tmp_path: Path) -> None:
     server = build_server(ws)
     names = set(server._tool_manager._tools)
     assert {"bridge_tool_groups", "job_start", "ide_retrieve", "ide_toolchains", "artifact_list", "bridge_profiles"}.issubset(names)
-    groups = server._tool_manager.get_tool("bridge_tool_groups").fn()
+    groups = asyncio.run(server._tool_manager.get_tool("bridge_tool_groups").fn())
     assert groups["ok"] is True
     assert groups["total_tools"] == 64
     assert any(group["name"] == "jobs" and "job_start" in group["tools"] for group in groups["groups"])
-    retrieved = server._tool_manager.get_tool("ide_retrieve").fn(query="answer")
+    retrieved = asyncio.run(server._tool_manager.get_tool("ide_retrieve").fn(query="answer"))
     assert retrieved["ok"] is True
-    page = server._tool_manager.get_tool("ide_read_file").fn(path="app/mod.py", start_line=1, end_line=1)
+    page = asyncio.run(
+        server._tool_manager.get_tool("ide_read_file").fn(path="app/mod.py", start_line=1, end_line=1)
+    )
     assert page["ok"] is True and page["content"] == "def answer():\n"

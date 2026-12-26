@@ -2,6 +2,7 @@
 # Pinned to the official Python MCP SDK; the server supports both the 1.x
 # FastMCP API and the 2.x MCPServer API.
 mcp>=2.3,<3
+jsonschema>=4,<5
 
 # Tests only.
 pytest>=8,<9

@@ -20,11 +20,15 @@ Policy comes from the environment:
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import inspect
 import functools
 import json
 import os
 import sys
+
+from jsonschema import Draft202012Validator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -33,6 +37,7 @@ from . import sdk_compat
 from .adapters import AdapterRegistry
 from .artifacts import ArtifactService
 from .build_runner import BuildRunner
+from .command_engine import CommandEngine, enabled_groups
 from .contracts import Permission, ToolSpec
 from .editing import EditingService
 from .intelligence import IntelligenceService
@@ -57,9 +62,15 @@ WRITE_TOOLS = tuple(
 if len(set(READ_ONLY_TOOLS + WRITE_TOOLS)) != len(_MANIFEST):
     raise RuntimeError(f"invalid tier or duplicate name in tool manifest: {_MANIFEST_PATH}")
 SUPPORTED_TOOLS = READ_ONLY_TOOLS + WRITE_TOOLS
+_COMMANDS = {entry["name"]: entry for entry in _MANIFEST}
 
 _SDK = sdk_compat.get_runtime()
 _MCPServer = _SDK.server_class
+_CONTEXT, _ = sdk_compat.resolve_symbol(
+    (("mcp.server.mcpserver.context", "Context"),) if _SDK.server_api == "MCPServer"
+    else (("mcp.server.fastmcp", "Context"),)
+)
+_CONTEXT_ARG = "bridge_operator_context"
 
 WORKFLOW_GUIDE_TEXT = """Use this compact workflow for coding work in the workspace:
 
@@ -80,7 +91,7 @@ WORKFLOW_GUIDE_TEXT = """Use this compact workflow for coding work in the worksp
 
 Policy: read-only is the default. Write and execute tools need
 BRIDGE_READ_ONLY=false, an explicit BRIDGE_WRITE_ALLOW scope, named
-BRIDGE_ALLOWED_OPERATIONS, and approve=true. Imported tools obey operator
+BRIDGE_ALLOWED_OPERATIONS, approve=true and operator confirmation. Imported tools obey operator
 permissions and the same approval rules. Never claim a check ran unless its
 result is present."""
 
@@ -171,34 +182,6 @@ def _unexpected(tool: str, exc: Exception) -> dict[str, Any]:
     }
 
 
-def _permissions_for(name: str) -> tuple[Permission, ...]:
-    if name in {
-        "ide_write_file",
-        "ide_patch_apply",
-        "ide_patch_undo",
-        "ide_scaffold_apply",
-    }:
-        return (Permission.WRITE,)
-    if name in {
-        "ide_run_task",
-        "ide_start_server",
-        "ide_stop_server",
-        "build_run",
-        "build_cancel",
-        "build_preview_start",
-        "build_preview_stop",
-        "ide_prepare_dependencies",
-        "job_start",
-        "job_cancel",
-        "artifact_preview_start",
-        "artifact_preview_stop",
-        "native_launch",
-        "native_stop",
-    }:
-        return (Permission.EXECUTE, Permission.WRITE)
-    return (Permission.READ,)
-
-
 def _capabilities_for(name: str) -> tuple[str, ...]:
     if name.startswith("ide_patch_"):
         return ("navigation", "editing", "atomic-write", "undo")
@@ -230,7 +213,11 @@ def _imported_arg_model(tool_name: str, schema: dict[str, Any]) -> Any:
 
 
 def build_server(workspace: Workspace | None = None) -> Any:
-    """Create the MCP server and register every native and imported tool."""
+    """Create the MCP server and register every enabled native/imported tool."""
+    return _build_runtime(workspace)[0]
+
+
+def _build_runtime(workspace: Workspace | None = None, *, load_imports: bool = True) -> tuple[Any, CommandEngine]:
     if _MCPServer is None:
         raise BridgeError(
             "MCP SDK server class is unavailable: "
@@ -239,7 +226,10 @@ def build_server(workspace: Workspace | None = None) -> Any:
         )
     ws = workspace or Workspace()
     editing = EditingService(ws)
+    groups = enabled_groups(_MANIFEST)
+    active = tuple(name for name in SUPPORTED_TOOLS if _COMMANDS[name]["group"] in groups)
     registry = ToolRegistry(ws)
+    engine = CommandEngine(registry)
     imports = McpImportManager(ws, registry)
     adapters = AdapterRegistry(ws.root)
     builder = BuildRunner(ws, adapters)
@@ -254,7 +244,7 @@ def build_server(workspace: Workspace | None = None) -> Any:
         instructions=(
             "Local standalone coding toolkit over a workspace. Start with "
             "bridge_health, then ide_list_projects. Read-only is the default; "
-            "write/execute tools need approve=true, BRIDGE_READ_ONLY=false, an "
+            "write/execute tools need operator confirmation, approve=true, BRIDGE_READ_ONLY=false, an "
             "explicit BRIDGE_WRITE_ALLOW scope, and named build operations in "
             "BRIDGE_ALLOWED_OPERATIONS. Inspect -> plan -> preview/apply patches "
             "-> run checks -> fix -> build/verify artifacts. Adapters report "
@@ -305,15 +295,30 @@ def build_server(workspace: Workspace | None = None) -> Any:
         nonlocal native_schema_warned
         name = fn.__name__
 
-        @functools.wraps(fn)
-        def wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            try:
-                return fn(*args, **kwargs)
-            except BridgeError as exc:
-                return _error(fn.__name__, exc)
-            except Exception as exc:  # noqa: BLE001 - reported, never swallowed silently
-                return _unexpected(fn.__name__, exc)
+        if name not in _COMMANDS:
+            raise RuntimeError(f"unregistered native command: {name}")
+        if name not in active:
+            return fn
+        signature = inspect.signature(fn)
 
+        @functools.wraps(fn)
+        async def wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            try:
+                context = kwargs.pop(_CONTEXT_ARG, None)
+                bound = signature.bind(*args, **kwargs)
+                return await engine.call(name, dict(bound.arguments), context)
+            except BridgeError as exc:
+                return _error(name, exc)
+            except Exception as exc:  # noqa: BLE001 - structured tool error
+                return _unexpected(name, exc)
+
+        if name in WRITE_TOOLS and _CONTEXT is not None:
+            wrapped.__annotations__ = {**wrapped.__annotations__, _CONTEXT_ARG: _CONTEXT}
+            wrapped.__signature__ = signature.replace(  # type: ignore[attr-defined]
+                parameters=[*signature.parameters.values(), inspect.Parameter(
+                    _CONTEXT_ARG, inspect.Parameter.KEYWORD_ONLY, default=None, annotation=_CONTEXT,
+                )],
+            )
         annotations = sdk_compat.make_tool_annotations(
             read_only=name not in WRITE_TOOLS,
             runtime=_SDK,
@@ -327,13 +332,16 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 if not native_schema_warned:
                     sdk_errors.append("native tool schema lookup unavailable; using minimal schemas")
                     native_schema_warned = True
-            perms = _permissions_for(name)
+            tier = _COMMANDS[name]["tier"]
+            perms = {"read": (Permission.READ,), "write": (Permission.WRITE,),
+                     "exec": (Permission.EXECUTE, Permission.WRITE)}[tier]
             registry.register_native(
                 ToolSpec(
                     name=name,
                     description=fn.__doc__ or "",
                     input_schema=schema,
-                    handler=lambda _handler=wrapped, **kwargs: _handler(**kwargs),
+                    handler=fn,
+                    metadata={"group": _COMMANDS[name]["group"]},
                     permissions=perms,
                     capabilities=_capabilities_for(name),
                     source="native",
@@ -348,7 +356,7 @@ def build_server(workspace: Workspace | None = None) -> Any:
         current = {
             name
             for name in registry.names()
-            if (registry.get(name) is not None and registry.get(name).source == "imported")
+            if "imports" in groups and (registry.get(name) is not None and registry.get(name).source == "imported")
         }
         for name in sorted(exposed_imported - current):
             sdk_compat.remove_dynamic_tool(server, name, runtime=_SDK)
@@ -365,13 +373,21 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 continue
             schema = copy.deepcopy(spec.input_schema)
 
-            def handler(_name: str = name, **kwargs: Any) -> dict[str, Any]:
-                try:
-                    return registry.call(_name, dict(kwargs))
-                except BridgeError as exc:
-                    return _error(_name, exc)
-                except Exception as exc:  # noqa: BLE001
-                    return _unexpected(_name, exc)
+            context_key = _CONTEXT_ARG
+            while context_key in (schema.get("properties") or {}):
+                context_key += "_"
+            context_key = context_key if spec.requires_approval and _CONTEXT is not None else None
+
+            def bind_import(tool_name: str, context_arg: str | None) -> Callable[..., Any]:
+                async def handler(**kwargs: Any) -> dict[str, Any]:
+                    try:
+                        context = kwargs.pop(context_arg, None) if context_arg else None
+                        return await engine.call(tool_name, dict(kwargs), context)
+                    except BridgeError as exc:
+                        return _error(tool_name, exc)
+                    except Exception as exc:  # noqa: BLE001
+                        return _unexpected(tool_name, exc)
+                return handler
 
             annotations = sdk_compat.make_tool_annotations(
                 read_only=not spec.requires_approval,
@@ -381,9 +397,10 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 sdk_compat.register_dynamic_tool(
                     server,
                     name=name,
-                    fn=handler,
+                    fn=bind_import(name, context_key),
                     description=spec.description or f"Operator-approved imported tool {name}",
                     parameters=schema,
+                    context_kwarg=context_key,
                     annotations=annotations,
                     runtime=_SDK,
                 )
@@ -413,7 +430,9 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 "project_root": str(ws.root),
                 "policy": ws.policy(),
                 "ide": {"url": ide.get("url"), "reachable": ide.get("reachable")},
-                "supported_tools": list(SUPPORTED_TOOLS),
+                "supported_tools": list(active),
+                "tool_groups": sorted(groups),
+                "operator_channel": engine.channel,
                 "prompts": ["workflow_guide"] if workflow_prompt_registered else [],
                 "sdk": sdk_report(),
                 "audit_log": str(ws.audit_path),
@@ -435,9 +454,11 @@ def build_server(workspace: Workspace | None = None) -> Any:
                 "write_allow": list(ws.write_allow),
                 "allowed_operations": list(ws.allowed_operations),
                 "coding_mode": not ws.read_only,
-                "supported_tools": list(SUPPORTED_TOOLS),
-                "read_only_tools": list(READ_ONLY_TOOLS),
-                "write_tools": list(WRITE_TOOLS),
+                "supported_tools": list(active),
+                "tool_groups": sorted(groups),
+                "operator_channel": engine.channel,
+                "read_only_tools": [name for name in active if name in READ_ONLY_TOOLS],
+                "write_tools": [name for name in active if name in WRITE_TOOLS],
                 "prompts": ["workflow_guide"] if workflow_prompt_registered else [],
                 "sdk": sdk_report(),
                 "workspace_root": str(ws.root),
@@ -446,12 +467,13 @@ def build_server(workspace: Workspace | None = None) -> Any:
                     {
                         "name": name,
                         "write": name in WRITE_TOOLS,
-                        "approval": "approve=true" if name in WRITE_TOOLS else "not required",
+                        "approval": "operator confirmation + approve=true" if name in WRITE_TOOLS else "not required",
+                        "group": _COMMANDS[name]["group"],
                     }
-                    for name in SUPPORTED_TOOLS
+                    for name in active
                 ],
                 "registry": {
-                    "native_count": len(READ_ONLY_TOOLS) + len(WRITE_TOOLS),
+                    "native_count": len(active),
                     "imported_tools": sorted(exposed_imported),
                 },
             }
@@ -1129,14 +1151,14 @@ def build_server(workspace: Workspace | None = None) -> Any:
         return _ok(ws.stop_server(pid=pid, approve=approve))
 
     # Operator-approved imports are loaded at startup only when configured.
-    if os.environ.get("BRIDGE_MCP_IMPORTS_CONFIG"):
+    if load_imports and "imports" in groups and os.environ.get("BRIDGE_MCP_IMPORTS_CONFIG"):
         try:
             registry_refresh(imports)
         except Exception:  # pragma: no cover - broken imports never break native tools
             pass
         sync_imported_tools()
 
-    return server
+    return server, engine
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1151,6 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "--selftest":
         # Prints the tool surface without speaking MCP; useful for launchers.
         ws = Workspace()
+        groups = enabled_groups(_MANIFEST)
         print(
             json.dumps(
                 {
@@ -1158,12 +1181,52 @@ def main(argv: list[str] | None = None) -> int:
                     "version": VERSION,
                     "workspace_root": str(ws.root),
                     "policy": ws.policy(),
-                    "tools": list(SUPPORTED_TOOLS),
+                    "tools": [name for name in SUPPORTED_TOOLS if _COMMANDS[name]["group"] in groups],
+                    "tool_groups": sorted(groups),
                 },
                 indent=2,
             )
         )
         return 0
+    if args == ["--tool-catalog"]:
+        ws = Workspace()
+        server, _ = _build_runtime(ws, load_imports=False)
+        active_groups = enabled_groups(_MANIFEST)
+        entries = []
+        for name in SUPPORTED_TOOLS:
+            if _COMMANDS[name]["group"] in active_groups:
+                schema = sdk_compat.get_tool_schema(server, name, runtime=_SDK)
+                if schema is None:
+                    print(json.dumps(_error(name, BridgeError("generated input schema unavailable", "SDK_UNSUPPORTED"))))
+                    return 1
+                entries.append({**_COMMANDS[name], "input_schema": schema})
+        print(json.dumps({"groups": sorted(active_groups), "tools": entries}, indent=2))
+        return 0
+    if len(args) == 2 and args[0] == "--call-read":
+        name = args[1]
+        try:
+            if name not in READ_ONLY_TOOLS or _COMMANDS[name]["group"] == "imports":
+                raise BridgeError("--call-read supports native non-import read tools only", "CLI_READ_ONLY")
+            raw = sys.stdin.buffer.read(262145)
+            if len(raw) > 262144:
+                raise BridgeError("argument JSON exceeds 256 KiB", "INVALID_ARGUMENT")
+            parsed = json.loads(raw) if raw.strip() else {}
+            sdk_server, engine = _build_runtime(load_imports=False)
+            if engine.registry.get(name) is None:
+                raise BridgeError(f"tool not enabled: {name}", "TOOL_NOT_FOUND")
+            schema = sdk_compat.get_tool_schema(sdk_server, name, runtime=_SDK)
+            if schema is None:
+                raise BridgeError("generated input schema unavailable", "SDK_UNSUPPORTED")
+            schema["additionalProperties"] = False
+            if not Draft202012Validator(schema).is_valid(parsed):
+                raise BridgeError("arguments do not match the tool catalog input schema", "INVALID_ARGUMENT")
+            result = asyncio.run(engine.call(name, parsed))
+        except (ValueError, UnicodeError) as exc:
+            result = _error(name, BridgeError(f"invalid argument JSON: {exc}", "INVALID_ARGUMENT"))
+        except BridgeError as exc:
+            result = _error(name, exc)
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("ok") else 1
     server = build_server()
     server.run(transport="stdio")
     return 0

@@ -235,6 +235,7 @@ class ToolRegistry:
         self.ws = ws
         self._tools: dict[str, ToolSpec] = {}
         self._lock = threading.RLock()
+        self._operator_authority: object | None = None
 
     # -- registration --------------------------------------------------------
     def register(self, spec: ToolSpec) -> ToolSpec:
@@ -447,8 +448,13 @@ class ToolRegistry:
             return len(self._tools)
 
     # -- dispatch ------------------------------------------------------------
-    def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Validate arguments, enforce imported-tool policy and dispatch."""
+    def require_operator_authority(self, authority: object) -> None:
+        if self._operator_authority is not None:
+            raise RuntimeError("operator authority already configured")
+        self._operator_authority = authority
+
+    def prepare_call(self, name: str, arguments: dict[str, Any] | None = None) -> tuple[ToolSpec, dict[str, Any]]:
+        """Resolve and validate the exact command before authorization."""
         with self._lock:
             spec = self._tools.get(name)
             if spec is None:
@@ -459,7 +465,18 @@ class ToolRegistry:
                 f"{name}: tool is {status}",
                 _BLOCKING_HEALTH[status],
             )
-        args = validate_arguments(spec.input_schema, arguments, tool=name)
+        return spec, validate_arguments(spec.input_schema, arguments, tool=name)
+
+    def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        spec, args = self.prepare_call(name, arguments)
+        return self.execute_prepared(spec, args)
+
+    def execute_prepared(self, spec: ToolSpec, args: dict[str, Any], *, authority: object | None = None) -> dict[str, Any]:
+        name = spec.name
+        if spec.requires_approval and self._operator_authority is not None and authority is not self._operator_authority:
+            raise BridgeError("operator confirmation is required", "APPROVAL_REQUIRED")
+        if self.get(name) is not spec:
+            raise BridgeError("command changed while awaiting approval", "TOOL_CHANGED")
         if spec.source == "imported":
             return self._call_imported(spec, args)
         try:

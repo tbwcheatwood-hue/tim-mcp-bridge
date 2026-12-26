@@ -32,7 +32,7 @@ The prompt accepts one optional argument, `project`, and returns:
 
 Read-only mode is the default. Write and execute tools need
 `BRIDGE_READ_ONLY=false`, an explicit `BRIDGE_WRITE_ALLOW` scope, named
-`BRIDGE_ALLOWED_OPERATIONS` and `approve=true`. Imported tools obey operator
+`BRIDGE_ALLOWED_OPERATIONS`, `approve=true`, and a separate one-call operator confirmation. Imported tools obey operator
 permissions and the same approval rules.
 
 Clients that do not show MCP prompts can use the same guide from

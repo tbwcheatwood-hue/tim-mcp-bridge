@@ -218,7 +218,15 @@ def test_wizard_mutation_test_requires_flag_and_uses_disposable_workspace(tmp_pa
     assert mutation["performed"] is True
     assert mutation["disposable"] is True
     assert mutation["denied_code"] == "APPROVAL_REQUIRED"
-    assert mutation["content_matches"] is True
+    # In a non-interactive test the per-call operator confirmation must refuse
+    # the write, not silently approve it.
+    assert mutation["unattended_operator_refusal"] is True
+    assert mutation["approved_code"] in {
+        "OPERATOR_UNAVAILABLE",
+        "OPERATOR_DECLINED",
+        "OPERATOR_TIMEOUT",
+    }
+    assert mutation["content_matches"] is False
     assert report["mutation_test"] == {"requested": True, "performed": True}
     assert _snapshot(workspace) == before
 

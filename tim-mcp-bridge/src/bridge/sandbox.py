@@ -324,6 +324,25 @@ def _add_bind(argv: list[str], flag: str, source: Path, target: Path | None = No
         argv.extend([flag, str(source), str(source if target is None else target)])
 
 
+def _normalize_executable(raw: str, cwd: Path) -> str:
+    """Keep Python virtual environments active when invoking a scoped command."""
+    if "/" not in raw and os.sep not in raw:
+        return raw
+    executable = Path(raw).expanduser()
+    candidate = executable if executable.is_absolute() else cwd / executable
+    try:
+        if not candidate.exists():
+            return raw
+        parent = candidate.parent.resolve()
+        if (parent.parent / "pyvenv.cfg").is_file() and candidate.name.startswith("python"):
+            # CPython checks for pyvenv.cfg relative to argv[0], not the base
+            # binary to which the final symlink points.
+            return str(parent / candidate.name)
+        return str(candidate.resolve())
+    except OSError:
+        return raw
+
+
 def prepare_command(
     argv: Sequence[str],
     *,
@@ -358,23 +377,11 @@ def prepare_command(
         if resolved.exists() and resolved not in allowed_writes:
             allowed_writes.append(resolved)
 
-    # Canonicalize an executable path such as ``.../tim-mcp-bridge/../.venv/bin/python``.
-    # The sandbox only mounts the canonical toolchain/venv root, not arbitrary
-    # intermediate parent directories, so resolving argv[0] keeps the command
-    # runnable without widening the mount namespace.
+    # Normalize redundant or symlinked parent directories without discarding
+    # a Python venv's launcher identity (its final symlink is significant).
     normalized_argv = [str(part) for part in argv]
     if normalized_argv:
-        executable = Path(normalized_argv[0]).expanduser()
-        if os.sep in normalized_argv[0] or "/" in normalized_argv[0]:
-            candidate = executable if executable.is_absolute() else work_dir / executable
-            try:
-                if candidate.exists():
-                    # Canonicalize the parent directory, but keep the final name
-                    # as a symlink. Resolving a venv interpreter to /usr/bin/python
-                    # loses pyvenv.cfg, so the venv packages disappear.
-                    normalized_argv[0] = str(candidate.parent.resolve() / candidate.name)
-            except OSError:
-                pass
+        normalized_argv[0] = _normalize_executable(normalized_argv[0], work_dir)
 
     base_env = safe_child_env(os.environ)
     if env is not None:

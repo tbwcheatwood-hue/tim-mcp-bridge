@@ -70,7 +70,10 @@ checkout launcher completed a full live cycle in 7 turns: `ide_list_projects`,
 test` with exit code 0, and `build_run build` with exit code 0. The harness
 reported `status: "completed"`, `live_model_tested: true`, `file_fixed: true`,
 `patch_applied: true`, `test_passed: true`, `build_passed: true`, bridge
-version `1.1.0` and 64 tools.
+version `1.1.0` and 64 tools. That run was recorded before the upstream
+per-call operator-confirmation change was merged; an unattended rerun now
+stops honestly with `OPERATOR_UNAVAILABLE` unless a human confirms at the
+terminal or through a client that delivers elicitation.
 Two other listed models (`qwen/qwen4-35b-a3b`, `google/gemma-4-26b-a4b-qat`)
 failed to load in LM Studio. No Source Forge GUI session was available for an
 interactive client drive and that step remains unverified, not mocked. The

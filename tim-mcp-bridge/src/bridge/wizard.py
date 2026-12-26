@@ -661,31 +661,51 @@ def _disposable_mutation_check(launcher: Path) -> dict[str, Any]:
                 "ide_write_file",
                 {"path": target, "content": marker, "approve": True},
             )
+            approved_code = None
+            if approved.get("ok") is False and isinstance(approved.get("error"), dict):
+                approved_code = approved.get("error", {}).get("code")
             read_back = client.call_tool("ide_read_file", {"path": target})
             file_exists = (workspace / target).is_file()
             content_matches = file_exists and (workspace / target).read_text(encoding="utf-8") == marker
-            ok = (
-                denied.get("ok") is False
-                and denied_code == "APPROVAL_REQUIRED"
-                and approved.get("ok") is True
+            unattended_refused = (
+                approved.get("ok") is False
+                and approved_code in {"OPERATOR_UNAVAILABLE", "OPERATOR_DECLINED", "OPERATOR_TIMEOUT"}
+                and not file_exists
+            )
+            interactive_approved = (
+                approved.get("ok") is True
                 and read_back.get("ok") is True
                 and read_back.get("content") == marker
                 and content_matches
             )
+            ok = (
+                denied.get("ok") is False
+                and denied_code == "APPROVAL_REQUIRED"
+                and (unattended_refused or interactive_approved)
+            )
+            if unattended_refused:
+                message = (
+                    "unapproved write was refused with APPROVAL_REQUIRED and the per-call operator "
+                    f"confirmation was enforced (unattended approval refused with {approved_code})"
+                )
+            elif interactive_approved:
+                message = "unapproved write was refused with APPROVAL_REQUIRED and an operator-approved write succeeded in a disposable workspace"
+            else:
+                message = "operator confirmation flow did not behave as expected"
             return {
                 **_check(
                     "operator_confirmation",
                     ok,
-                    "unapproved write was refused with APPROVAL_REQUIRED and approved write succeeded in a disposable workspace"
-                    if ok
-                    else "operator confirmation flow did not behave as expected",
-                    "check BRIDGE_READ_ONLY/BRIDGE_WRITE_ALLOW policy and audit log in the disposable data dir",
+                    message,
+                    "check BRIDGE_READ_ONLY/BRIDGE_WRITE_ALLOW policy, operator channel and audit log in the disposable data dir",
                 ),
                 "performed": True,
                 "disposable": True,
                 "workspace_was_temporary": True,
                 "denied_code": denied_code,
                 "approved_ok": approved.get("ok") is True,
+                "approved_code": approved_code,
+                "unattended_operator_refusal": unattended_refused,
                 "content_matches": content_matches,
             }
         except Exception as exc:  # noqa: BLE001

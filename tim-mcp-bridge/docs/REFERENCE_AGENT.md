@@ -85,3 +85,7 @@ error, it says `lmstudio_error`. If the bridge launcher is missing, it says
   is the inference endpoint. Do not describe the inference API as an MCP
   client.
 - The harness does not auto-retry denied operations or bypass bridge policy.
+- Write/execute tools use the Bridge's per-call operator confirmation. Run the
+  harness interactively in a foreground terminal so the operator can answer
+  the challenge, or use a client channel that delivers elicitation to a human.
+  A non-interactive run stops honestly with `OPERATOR_UNAVAILABLE`.

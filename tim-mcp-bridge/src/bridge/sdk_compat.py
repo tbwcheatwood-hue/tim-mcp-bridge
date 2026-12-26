@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import importlib
 import importlib.metadata
+import inspect
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -326,6 +327,7 @@ def register_dynamic_tool(
     description: str,
     parameters: dict[str, Any],
     annotations: Any | None = None,
+    context_kwarg: str | None = None,
     runtime: SdkRuntime | None = None,
 ) -> Any:
     """Register an imported tool with an arbitrary JSON schema."""
@@ -347,7 +349,8 @@ def register_dynamic_tool(
             description=description,
             parameters=copy.deepcopy(parameters),
             fn_metadata=metadata,
-            is_async=False,
+            is_async=inspect.iscoroutinefunction(fn),
+            context_kwarg=context_kwarg,
             annotations=annotations,
         )
     except Exception as exc:  # noqa: BLE001 - surface incompatible constructor shape

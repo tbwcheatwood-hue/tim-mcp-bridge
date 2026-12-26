@@ -578,7 +578,7 @@ class GoAdapter(BaseAdapter):
 
     def probe(self, project_dir: Path) -> list[ToolchainStatus]:
         return [
-            probe_toolchain("go", name="go", version_args=("version",), required=True, cwd=project_dir),
+            probe_toolchain("go", name="go", version_args=("version",), required=True, cwd=project_dir, require_success=True),
             probe_toolchain("gofmt", name="gofmt", version_args=("-h",), required=False, cwd=project_dir),
         ]
 

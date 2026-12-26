@@ -20,6 +20,7 @@ from bridge.permissions import (  # noqa: E402
 )
 from bridge.sandbox import (  # noqa: E402
     SandboxError,
+    _normalize_executable,
     prepare_command,
     sandbox_status,
 )
@@ -419,3 +420,18 @@ def test_read_only_memory_propose_opt_in_remains_off_by_default(
     assert load_settings().memory_propose_enabled is False
     monkeypatch.setenv("BRIDGE_MEMORY_PROPOSE_ENABLED", "true")
     assert load_settings().memory_propose_enabled is True
+
+
+def test_executable_normalization_keeps_real_venv_active(tmp_path: Path) -> None:
+    venv = tmp_path / "isolated-venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=20)
+    alias = tmp_path / "alias"
+    alias.symlink_to(venv, target_is_directory=True)
+    exe = alias / "bin" / "python"
+    normalized = _normalize_executable(str(exe), tmp_path)
+    assert Path(normalized) == venv / "bin" / "python"
+    launched = subprocess.run(
+        [normalized, "-c", "import sys; print(sys.prefix)"],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    assert Path(launched.stdout.strip()) == venv
